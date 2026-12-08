@@ -93,8 +93,12 @@ Liveness probing never runs a command on the remote, so the remote's auth log
         end-to-end probe of the actual reverse listener, so it catches a "live
         drop" (connection up but forward silently dead) that a transport check
         would miss.
-      - forward tunnel-check: a local socket connect to 127.0.0.1:<local_port>.
-
+      - forward tunnel-check: a local socket connect to 127.0.0.1:<local_port>
+        (the listener is local, so that alone proves nothing about the remote),
+        ending with the request OpenSSH's ServerAliveInterval sends -- sshd
+        answers it with REQUEST_FAILURE, and the round trip is the point. It is
+        bounded by REPLY_TIMEOUT, not by --probe-timeout: a busy link answers
+        late, and a fired watchdog closes the transport.
 Pre-requisites:
     pip install invoke fabric paramiko
 
@@ -139,7 +143,9 @@ logger = logging.getLogger("priestsh")
 # ---------------------------------------------------------------------------
 
 CONNECT_TIMEOUT = 30              # s; bound conn.open() so a black-holed peer can't hang it
-PROBE_TIMEOUT = 2                 # s; tunnel-check probe timeout (direct-tcpip / local socket)
+PROBE_TIMEOUT = 2                 # s; reverse probe (direct-tcpip) and forward local connect.
+                                  # The forward's round trip to the remote is bounded by
+                                  # REPLY_TIMEOUT instead: a busy link answers late.
 TUNNEL_RECREATE_DELAY = 1         # s; pause between tunnel-context recreations
 DEFAULT_TUNNEL_CHECK_EVERY = 3    # run the end-to-end tunnel check every Nth keep-alive tick
 DEFAULT_TUNNEL_CHECK_RETRIES = 3  # consecutive tunnel-check failures -> escalate to full reconnect
@@ -474,6 +480,7 @@ def reverse_forward(conn, remote_port, local_port, local_host="localhost"):
             state["closed"] = True
             live = list(tunnels)
         _stop_relays(live)
+        connect_failed.flush("forwarded connections")
         transport.cancel_port_forward(address="localhost", port=remote_port)
 
 
@@ -546,9 +553,27 @@ class RateLimitedWarnings:
                 self._quiet += 1
                 logger.debug("%s (suppressed)", message)
                 return
-            quiet, self._warned, self._quiet = self._quiet, now, 0
-        more = f"; {quiet} more since the last warning" if quiet else ""
-        logger.warning("%s%s", message, more)
+            quiet, self._warned = self._quiet, now
+            self._quiet = 0
+            what = message
+        self._report(what, quiet)
+
+    def _report(self, what, quiet):
+        more = f"; {quiet} more failures since the last warning" if quiet else ""
+        logger.warning("%s%s", what, more)
+
+    def flush(self, what="failures"):
+        """Report a burst that has ended.
+
+        Without this one WARNING stands for however many failures it swallowed,
+        and the count only surfaces with the *next* loud warning -- a different
+        event, or never, since a recreate or a reconnect throws the limiter
+        away."""
+        with self._lock:
+            quiet, self._quiet = self._quiet, 0
+        if quiet:
+            self._report(f"{quiet} {what} were dropped in the last "
+                         f"{self._every:.0f}s", 0)
 
 
 def _stop_relays(relays):
@@ -595,12 +620,18 @@ def _stop_relays(relays):
 
 def _wait_for_wake(wake_r, timeout=1.0):
     """Wait for the teardown's wake byte, or for ``timeout``. Returns True if it
-    came. Used where a loop would otherwise sleep where nothing can wake it."""
+    came. Used where a loop would otherwise sleep where nothing can wake it.
+
+    ``poll``, not ``select``: the wake socket is created beside the listener, so
+    it is past descriptor 1023 exactly when the listener is, and ``select``
+    raises ValueError there -- which would read as "the teardown is here" and end
+    the accept loop without a word."""
+    poller = select.poll()
+    poller.register(wake_r, select.POLLIN)
     try:
-        ready, _, _ = select.select([wake_r], [], [], timeout)
-    except (OSError, ValueError):
+        return bool(poller.poll(int(timeout * 1000)))
+    except OSError:
         return True               # the socket is gone: the teardown is here
-    return bool(ready)
 
 
 def _add_relay(tunnels, channel, sock, since_prune):
@@ -758,11 +789,13 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
                     return
                 if wake_r.fileno() in events or state["closed"]:
                     return
-                # No "is the listener in events" check here on purpose: a
-                # non-blocking listener makes accept() raise EAGAIN when
-                # nothing is pending, and that path is the one that must not
-                # end the loop. Two ways to skip a syscall would leave both
-                # untested -- each makes the other unreachable.
+                if listener.fileno() not in events:
+                    # Nothing to accept. The listener is also non-blocking and
+                    # accept() also tolerates EAGAIN, so this is a third way to
+                    # say the same thing -- each of the three has a test that
+                    # reaches its own path, and the original bug was an accept()
+                    # on a poll that had said nothing.
+                    continue
                 try:
                     client, addr = listener.accept()
                 except BlockingIOError:         # nothing pending after all
@@ -792,8 +825,8 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
                                      daemon=True,
                                      name="priestsh-forward-serve").start()
                 except Exception as exc:
-                    client.close()
                     serve_failed.warn(f"cannot handle a forwarded connection: {exc}")
+                    client.close()
         finally:
             listener.close()
 
@@ -834,6 +867,9 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
         wake_r.close()
         wake_w.close()
         _stop_relays(live)
+        # A burst that ended is reported here, while the count still exists.
+        fd_exhausted.flush("forwarded connections")
+        serve_failed.flush("forwarded connections")
 
 
 class ForwardTunnelStrategy(TunnelStrategy):
@@ -907,19 +943,22 @@ class ForwardTunnelStrategy(TunnelStrategy):
         transport, which ends the session and takes us to layer 2 -- the same
         recovery reverse mode gets from its probe."""
         transport = conn.transport
-        with TransportWatchdog(conn, self.probe_timeout,
-                               "the remote's answer to a keep-alive request") as guard:
+        # REPLY_TIMEOUT, not probe_timeout: the watchdog's job here is to end a
+        # wait that will never be answered, and a *busy* link answers late. The
+        # request queues behind the forward's own data -- up to a channel window
+        # per busy channel -- so a 2 s bound cut every upload on an uplink below
+        # about 7 Mbit/s at its first check, and a fired watchdog closes the
+        # transport, which made that a session kill rather than a failed check.
+        with TransportWatchdog(conn, max(REPLY_TIMEOUT, self.probe_timeout),
+                               "the remote's answer to a keep-alive request"):
             try:
                 transport.global_request("keepalive@openssh.com", wait=True)
             except Exception as exc:
                 logger.debug("the remote did not answer a keep-alive request: %s", exc)
                 return False
-        if not transport.is_active():
-            return False
-        if guard.fired:
-            logger.warning("forward tunnel check failed: %s", guard.reason)
-            return False
-        return True
+        # No "the guard fired" branch here: _fire closes the transport, so the
+        # check above returns first. _fire has already logged why.
+        return bool(transport.is_active())
 
 
 def make_strategy(mode, local_port, remote_port, probe_timeout=PROBE_TIMEOUT):
@@ -1101,10 +1140,10 @@ class PersistentTunnel:
         on a black-holed/stalled link the write buffers and ``is_active()`` can
         stay True until paramiko's read thread errors or TCP times out
         (minutes). Prompt detection of a silently-dead tunnel is carried by the
-        layer-1 probe (``ReverseTunnelStrategy.check_health`` — a direct-tcpip
-        channel with a 2s timeout) which runs every
-        ``HealthMonitor.TUNNEL_CHECK_EVERY`` ticks, so worst-case end-to-end
-        detection is about ``TUNNEL_CHECK_EVERY * keep_alive_interval + 2s``."""
+        layer-1 probes, which run every ``HealthMonitor.TUNNEL_CHECK_EVERY``
+        ticks: the reverse one (a direct-tcpip channel, ``probe_timeout``) and
+        the forward one (a local connect plus a keep-alive request to the remote,
+        bounded by ``REPLY_TIMEOUT``)."""
         try:
             transport = conn.transport
             if transport is None or not transport.is_active():
@@ -1694,8 +1733,11 @@ def parse_cli_args():
     parser.add_argument("--tunnel-check-retries", type=int,
                         default=DEFAULT_TUNNEL_CHECK_RETRIES,
                         help="consecutive tunnel-check failures before escalating "
-                             "to a full reconnect (default: %(default)s)")
-    parser.add_argument("--probe-timeout", type=int, default=PROBE_TIMEOUT,
+                             "to a full reconnect (default: %(default)s). A check "
+                             "that gets no answer from the remote at all ends "
+                             "the session at once, whatever this says")
+    parser.add_argument("--probe-timeout", type=_positive_int,
+                        default=PROBE_TIMEOUT,
                         help="timeout (s) for the tunnel-check probe "
                              "(default: %(default)s)")
     return parser.parse_args()

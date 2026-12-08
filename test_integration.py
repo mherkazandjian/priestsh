@@ -41,6 +41,12 @@ LOCAL_PORT = int(os.environ.get("LOCAL_PORT", "22"))
 FORWARD_LOCAL_PORT = int(os.environ.get("FORWARD_LOCAL_PORT", "18080"))
 FORWARD_TARGET_PORT = 22
 FORWARD_DEAD_PORT = int(os.environ.get("FORWARD_DEAD_PORT", "19997"))
+# Forward mode on a throttled uplink: the port a sink listens on over there,
+# and the toxic's rate in KiB/s. 512 KiB/s is about 4 Mbit/s, which puts the
+# probe's round trip behind a full channel window at ~3.4 s -- longer than a
+# 2 s bound, shorter than the 10 s one the code uses.
+FORWARD_SINK_PORT = int(os.environ.get("FORWARD_SINK_PORT", "19998"))
+FORWARD_THROTTLE_KIBS = 512
 IDLE_CONNECTIONS = 32
 
 PROXY_NAME = "sshd_proxy"
@@ -447,38 +453,34 @@ class TestStallTimeoutRecovery:
 
 
 class TestBandwidthThrottle:
-    """Verify that a slow-but-working connection doesn't trigger false reconnects."""
+    """A slow-but-working link must not cause a reconnect.
 
-    def test_bandwidth_throttle(self, established_tunnel):
-        proc = established_tunnel
+    This measures it by counting the sessions the process opened. Reaching the
+    tunnel afterwards proves nothing: a reconnect re-establishes the listener
+    too, so the reachability check passed either way.
+    """
 
-        assert reverse_tunnel_reachable(), "Tunnel should be up before throttling"
+    def test_bandwidth_throttle(self, tmp_path):
+        write_ssh_config()
+        log = tmp_path / "priestsh.log"
+        proc = start_priestsh("toxiproxy", log)
+        try:
+            wait_until(reverse_tunnel_reachable, timeout=45, interval=2,
+                       description="reverse tunnel established")
 
-        toxi_add_toxic(
-            "throttle", "bandwidth",
-            attributes={"rate": 1},  # 1 KB/s
-        )
+            toxi_add_toxic("throttle", "bandwidth", attributes={"rate": 1})
+            time.sleep(20)
+            toxi_remove_toxic("throttle")
 
-        time.sleep(20)
+            wait_until(reverse_tunnel_reachable, timeout=30, interval=3,
+                       description="tunnel reachable after throttle removed")
 
-        still_works = False
-        for _ in range(5):
-            if reverse_tunnel_reachable():
-                still_works = True
-                break
-            time.sleep(5)
-
-        toxi_remove_toxic("throttle")
-
-        if not still_works:
-            wait_until(
-                reverse_tunnel_reachable,
-                timeout=30,
-                interval=3,
-                description="tunnel reachable after throttle removed",
-            )
-
-        assert proc.poll() is None, "priestsh process should still be running"
+            assert proc.poll() is None, "priestsh process should still be running"
+            text = read_log(log)
+            assert text.count("connecting to host") == 1, (
+                f"the throttled link caused a reconnect:\n{text[-3000:]}")
+        finally:
+            stop_priestsh(proc)
 
 
 class TestRemotePortCleanup:
@@ -718,9 +720,62 @@ class TestForwardRemoteTargetDown:
             time.sleep(25)                      # > 2 tunnel checks
             text = read_log(log)
             assert "cannot reach the remote" in text, text[-3000:]
+            # sshd answers the probe's keep-alive request with REQUEST_FAILURE,
+            # which paramiko returns as None. A probe that read that as "no"
+            # would fail every check here and nowhere else.
+            assert "tunnel check failed" not in text, text[-3000:]
             assert text.count("connecting to host") == 1, (
                 f"the SSH session was re-established\n{text[-3000:]}")
             assert proc.poll() is None, "priestsh process should still be running"
+        finally:
+            stop_priestsh(proc)
+
+
+class TestForwardOnAThrottledUplink:
+    """The forward's health check asks the remote for a reply, and the request
+    queues behind the tunnel's own data: up to a channel window per busy
+    channel. So the bound on that wait decides whether a busy link looks dead.
+
+    Measured (round-3 repro J): at 512 KiB/s a full window takes ~3.4 s, so a
+    2 s bound failed the check on the first probe -- and a fired watchdog closes
+    the transport, which turned a slow upload into a session kill. This test is
+    red at 2 s and green at 10 s, which is the pair "prove every fix twice"
+    asks for."""
+
+    def test_an_upload_survives_the_tunnel_check(self, tmp_path):
+        write_ssh_config()
+        run_on_sshd(f"nohup sh -c 'nc -lk {FORWARD_SINK_PORT} > /dev/null' "
+                    f">/dev/null 2>&1 &")
+        log = tmp_path / "priestsh.log"
+        proc = start_priestsh("toxiproxy", log, mode="forward",
+                             local_port=FORWARD_LOCAL_PORT,
+                             remote_port=FORWARD_SINK_PORT)
+        try:
+            wait_until(lambda: tcp_port_open("127.0.0.1", FORWARD_LOCAL_PORT),
+                       timeout=45, interval=2, description="the local listener")
+            # Upstream: the upload is what fills the window the probe queues behind.
+            toxi_add_toxic("throttle_up", "bandwidth",
+                           attributes={"rate": FORWARD_THROTTLE_KIBS},
+                           stream="upstream")
+            up = socket.create_connection(("127.0.0.1", FORWARD_LOCAL_PORT),
+                                          timeout=10)
+            up.settimeout(10)
+            try:
+                deadline = time.monotonic() + 50      # > 3 checks at -i 5
+                while time.monotonic() < deadline:
+                    up.sendall(b"u" * 65536)          # raises if the relay was cut
+            except OSError as exc:
+                pytest.fail(f"the upload was cut: {exc!r}\n{read_log(log)[-2000:]}")
+            finally:
+                toxi_remove_toxic("throttle_up")
+                up.close()
+
+            text = read_log(log)
+            assert text.count("connecting to host") == 1, (
+                f"the busy link caused a reconnect:\n{text[-3000:]}")
+            assert "tunnel check failed" not in text, text[-3000:]
+            assert "did not finish within" not in text, text[-3000:]
+            assert proc.poll() is None, "priestsh exited during the upload"
         finally:
             stop_priestsh(proc)
 

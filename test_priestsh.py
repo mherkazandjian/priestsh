@@ -2476,12 +2476,35 @@ class TestForwardProbeIsEndToEnd:
         conn.transport = transport
         strategy = ForwardTunnelStrategy(local_port=port, remote_port=80,
                                          probe_timeout=0.2)
-        t0 = time.monotonic()
-        assert strategy.check_health(conn) is False
-        took = time.monotonic() - t0
+        # The bound is REPLY_TIMEOUT on purpose (a busy link answers late), so
+        # the test shortens that rather than pretending the probe is quick.
+        with patch("priestsh.REPLY_TIMEOUT", 0.3):
+            t0 = time.monotonic()
+            assert strategy.check_health(conn) is False
+            took = time.monotonic() - t0
         assert transport.closed, "a silent remote was left connected"
         assert took < 2, f"the check took {took:.1f}s: no watchdog"
         transport.gate.set()
+
+    def test_a_slow_answer_is_still_an_answer(self):
+        # The bound a busy link has to fit under: the request queues behind the
+        # forward's own data, so a 2 s bound cut every upload on an uplink below
+        # about 7 Mbit/s. What the check waits for is REPLY_TIMEOUT, like every
+        # other wait on the remote's reply in this file.
+        port = self._listening_port()
+        transport = self._Transport()
+        conn = MagicMock()
+        conn.transport = transport
+
+        def slow_answer(*args, **kwargs):
+            time.sleep(0.4)                   # longer than probe_timeout
+            return None                       # sshd answers REQUEST_FAILURE
+
+        transport.global_request = slow_answer
+        strategy = ForwardTunnelStrategy(local_port=port, remote_port=80,
+                                         probe_timeout=0.1)
+        assert strategy.check_health(conn) is True
+        assert not transport.closed, "a slow answer closed a working transport"
 
     def test_a_dead_listener_fails_before_asking(self):
         # No listener: nothing to probe, and no request to waste.
@@ -2713,5 +2736,269 @@ class TestRound2Gaps:
                 finally:
                     release.set()
                     client.close()
+            finally:
+                cm.__exit__(None, None, None)
+
+
+class TestReviewRound3Gaps:
+    """Round-3 review: guards on the forward's keep-alive probe, the descriptor
+    back-off and the rate-limited warnings that no test held. A mutant of each
+    guard survived the suite before these."""
+
+    class _Transport(TestForwardProbeIsEndToEnd._Transport):
+        """The probe's fake, with a reply that takes ``delay`` seconds (polling
+        ``active`` while it waits, as paramiko does) or a remote that closes the
+        connection while the request is out."""
+
+        def __init__(self, delay=0.0, dies=False, **kwargs):
+            super().__init__(**kwargs)
+            self.delay = delay
+            self.dies = dies
+
+        def global_request(self, kind, data=None, wait=True):
+            self.requests.append((kind, wait))
+            if self.dies:
+                self.active = False
+                return None
+            deadline = time.monotonic() + self.delay
+            while time.monotonic() < deadline:
+                if not self.is_active():
+                    return None
+                time.sleep(0.02)
+            return None if not self.answer else MagicMock()
+
+    def setup_method(self):
+        self._listener = socket.socket()
+        self._listener.bind(("127.0.0.1", 0))
+        self._listener.listen(8)
+
+    def teardown_method(self):
+        self._listener.close()
+
+    def _check(self, transport, **kwargs):
+        conn = MagicMock()
+        conn.transport = transport
+        strategy = ForwardTunnelStrategy(local_port=self._listener.getsockname()[1],
+                                         remote_port=80, **kwargs)
+        return strategy.check_health(conn)
+
+    def test_the_reply_sshd_actually_sends_passes_the_check(self):
+        # OpenSSH's sshd answers keepalive@openssh.com with REQUEST_FAILURE, which
+        # paramiko hands back as None. The round trip is the point, not the answer.
+        transport = self._Transport(answer=False)
+        assert self._check(transport) is True
+        assert not transport.closed
+
+    def test_a_transport_that_dies_during_the_probe_fails_the_check(self):
+        # Closed by the remote, not by the watchdog: guard.fired stays False, and
+        # only the is_active() check stands between this and a True.
+        transport = self._Transport(dies=True)
+        assert self._check(transport) is False
+
+    def test_a_slow_answer_is_an_answer(self):
+        # Slow but working: on a loaded uplink the request queues behind the
+        # forward's own data (measured: 3.4 s behind one upload at 4 Mbit/s). A
+        # fired watchdog closes the transport -- a reconnect that also cuts that
+        # upload -- so its bound is the "the link is dead" one, not the probe's.
+        transport = self._Transport(delay=0.6)
+        with patch("priestsh.REPLY_TIMEOUT", 2):
+            assert self._check(transport, probe_timeout=0.2) is True
+        assert not transport.closed, "a slow but working link was disconnected"
+
+    def test_the_next_warning_says_how_many_were_swallowed(self, caplog):
+        limiter = priestsh.RateLimitedWarnings(0.3)
+        with caplog.at_level(logging.WARNING, logger="priestsh"):
+            for _ in range(3):
+                limiter.warn("cannot handle a forwarded connection: x")
+            time.sleep(0.35)
+            limiter.warn("cannot handle a forwarded connection: x")
+        lines = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(lines) == 2, lines
+        assert "2 more failures since the last warning" in lines[1], lines
+
+    def test_relays_the_os_will_not_start_warn_once(self, caplog):
+        server = _EchoServer()
+        port = _refusing_port()
+        conn = MagicMock()
+        conn.transport = _FakeTransport(target=("127.0.0.1", server.port))
+        with patch.object(priestsh.Tunnel, "start",
+                          side_effect=RuntimeError("cannot start new thread")), \
+                caplog.at_level(logging.WARNING, logger="priestsh"):
+            cm = priestsh.local_forward(conn, port, 8000)
+            cm.__enter__()
+            try:
+                for _ in range(3):
+                    client = socket.create_connection(("127.0.0.1", port), timeout=5)
+                    client.settimeout(5)
+                    assert client.recv(16) == b""
+                    client.close()
+            finally:
+                cm.__exit__(None, None, None)
+        server.close()
+        assert caplog.text.count("cannot serve a forwarded connection") == 1, caplog.text
+
+    def test_workers_the_os_will_not_start_warn_once(self, caplog):
+        port = _refusing_port()
+        conn = MagicMock()
+        conn.transport = _FakeTransport(refuse=True)
+        cm = priestsh.local_forward(conn, port, 8000)
+        cm.__enter__()
+        try:
+            with patch.object(priestsh.threading, "Thread",
+                              side_effect=RuntimeError("cannot start new thread")), \
+                    caplog.at_level(logging.WARNING, logger="priestsh"):
+                for _ in range(3):
+                    client = socket.create_connection(("127.0.0.1", port), timeout=5)
+                    client.settimeout(5)
+                    assert client.recv(16) == b""
+                    client.close()
+        finally:
+            cm.__exit__(None, None, None)
+        assert caplog.text.count("cannot handle a forwarded connection") == 1, caplog.text
+
+    def test_reverse_connect_threads_the_os_will_not_start_warn_once(self, caplog):
+        conn = MagicMock()
+        cm = real_reverse_forward(conn, 8000, _refusing_port(), local_host="127.0.0.1")
+        cm.__enter__()
+        handler = conn.transport.request_port_forward.call_args.kwargs["handler"]
+        pairs = [socket.socketpair() for _ in range(3)]
+        try:
+            with patch.object(priestsh.threading, "Thread",
+                              side_effect=RuntimeError("cannot start new thread")), \
+                    caplog.at_level(logging.WARNING, logger="priestsh"):
+                for channel, _ in pairs:
+                    handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))
+        finally:
+            cm.__exit__(None, None, None)
+            for left, right in pairs:
+                left.close()
+                right.close()
+        assert caplog.text.count("cannot handle a forwarded connection") == 1, caplog.text
+
+    def test_reverse_relays_the_os_will_not_start_warn_once(self, caplog):
+        server = _EchoServer()
+        conn = MagicMock()
+        cm = real_reverse_forward(conn, 8000, server.port, local_host="127.0.0.1")
+        cm.__enter__()
+        handler = conn.transport.request_port_forward.call_args.kwargs["handler"]
+        pairs = [socket.socketpair() for _ in range(3)]
+        try:
+            with patch.object(priestsh.Tunnel, "start",
+                              side_effect=RuntimeError("cannot start new thread")), \
+                    caplog.at_level(logging.WARNING, logger="priestsh"):
+                for channel, far in pairs:
+                    handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))
+                    far.settimeout(5)
+                    assert far.recv(16) == b""      # connect() closed that channel
+        finally:
+            cm.__exit__(None, None, None)
+            server.close()
+            for left, right in pairs:
+                left.close()
+                right.close()
+        assert caplog.text.count("cannot handle a forwarded connection") == 1, caplog.text
+
+    def test_an_accepted_socket_is_blocking_even_if_accept_passed_on_o_nonblock(self):
+        # BSD and macOS pass the listener's O_NONBLOCK on to accept()'s socket,
+        # CPython leaves it there for a listener with timeout 0, and a relay's
+        # blocking sendall would then fail on the first client that reads slowly.
+        class _BsdListener(socket.socket):
+            accepted = []
+
+            def accept(self):
+                client, addr = super().accept()
+                os.set_blocking(client.fileno(), False)
+                type(self).accepted.append(client)
+                return client, addr
+
+        server = _EchoServer()
+        port = _refusing_port()
+        conn = MagicMock()
+        conn.transport = _FakeTransport(target=("127.0.0.1", server.port))
+        with patch("priestsh.socket", _FlakySocketModule(_BsdListener)):
+            cm = priestsh.local_forward(conn, port, 8000)
+            cm.__enter__()
+            try:
+                client = socket.create_connection(("127.0.0.1", port), timeout=5)
+                client.settimeout(5)
+                client.sendall(b"ping")
+                assert client.recv(10) == b"ping"
+                assert _BsdListener.accepted, "nothing was accepted"
+                assert os.get_blocking(_BsdListener.accepted[0].fileno()), \
+                    "the accepted socket kept O_NONBLOCK: a relay's sendall can fail"
+                client.close()
+            finally:
+                cm.__exit__(None, None, None)
+        server.close()
+
+    def test_the_fd_back_off_waits_on_a_descriptor_above_1023(self):
+        # The accept loop moved to poll() because select() raises for fds >= 1024;
+        # the EMFILE back-off waits on the same wake socket, so it must too.
+        # select() read the ValueError as "the teardown is here" and ended the
+        # accept loop without a word.
+        import fcntl
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard < 1200:
+            pytest.skip(f"the hard fd limit ({hard}) is below 1200")
+        resource.setrlimit(resource.RLIMIT_NOFILE, (max(soft, 1200), hard))
+        wake_r, wake_w = socket.socketpair()
+        high = None
+        try:
+            high = socket.socket(fileno=fcntl.fcntl(wake_r.fileno(), fcntl.F_DUPFD, 1100))
+            t0 = time.monotonic()
+            assert priestsh._wait_for_wake(high, 0.3) is False, (
+                "no wake byte came, yet the back-off reported a teardown")
+            assert time.monotonic() - t0 >= 0.25
+            wake_w.sendall(b"\0")
+            assert priestsh._wait_for_wake(high, 0.3) is True
+        finally:
+            for sock in (high, wake_r, wake_w):
+                if sock is not None:
+                    sock.close()
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+    def test_a_wake_up_with_nothing_to_accept_does_not_end_the_accept_loop(self):
+        # poll() can report the listener readable with nothing left to accept (the
+        # client gave up in between): accept() raises BlockingIOError (EAGAIN).
+        # Kills g10, which the "is the listener in the events" check hides on an
+        # idle forward.
+        TestAcceptLoopResilience()._served(_refusing_port(), errors=1, code=errno.EAGAIN)
+
+    def test_an_idle_forward_does_not_call_accept(self):
+        # accept() only when poll() said the listener is readable (kills h11, which
+        # the BlockingIOError branch otherwise hides).
+        class _CountingListener(socket.socket):
+            calls = 0
+
+            def accept(self):
+                type(self).calls += 1
+                return super().accept()
+
+        conn = MagicMock()
+        conn.transport = _FakeTransport(refuse=True)
+        with patch("priestsh.socket", _FlakySocketModule(_CountingListener)), \
+                patch("priestsh.ACCEPT_POLL", 0.1):
+            cm = priestsh.local_forward(conn, _refusing_port(), 8000)
+            cm.__enter__()
+            try:
+                time.sleep(0.5)
+            finally:
+                cm.__exit__(None, None, None)
+        assert _CountingListener.calls == 0, f"accept() called {_CountingListener.calls}x while idle"
+
+    def test_the_listener_is_non_blocking(self):
+        # accept() must never sleep: the teardown joins the accept thread. poll()
+        # now keeps accept() off an idle listener, so only a spurious wake-up
+        # reaches a blocking accept -- which hides f7 from every other test.
+        module = _FlakySocketModule(socket.socket)
+        conn = MagicMock()
+        conn.transport = _FakeTransport(refuse=True)
+        with patch("priestsh.socket", module):
+            cm = priestsh.local_forward(conn, _refusing_port(), 8000)
+            cm.__enter__()
+            try:
+                listener = module.made[0]
+                assert listener.gettimeout() == 0.0, "the listener blocks: accept() can sleep"
             finally:
                 cm.__exit__(None, None, None)
