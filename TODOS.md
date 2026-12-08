@@ -1,7 +1,6 @@
 # TODOs
 
-Open work on priestsh, most important first. The code still carries its old name (`autossh.py`,
-logger `autossh`); see "Rename" below.
+Open work on priestsh, most important first.
 
 ## 1. Forward mode: replace fabric's `forward_local` (next)
 
@@ -61,30 +60,33 @@ paramiko: fabric's `@opens` silently logs in again on a closed transport, which 
 
 ## 2. Before publishing
 
-- **Recreate the history.** The first commit is the unsanitized import. Start `.git` afresh from
-  the sanitized tree (or squash) before the first push.
+- **Recreate the history.** Done: `.git` was rebuilt at the code directory, so the unsanitized import
+  is gone and `main` holds a single clean commit.
 - Re-run a sanitization pass over the tree and every commit message: host names, user names, home
-  paths, IP addresses, e-mail addresses.
+  paths, IP addresses, e-mail addresses. (Clean as of the rebuild; re-check after each change.)
 - Commit author e-mail: the configured address, or GitHub's noreply address.
-- `LICENSE` (none yet).
-- A root `README.md`: GitHub renders the root, and today there is only `priestsh/README.md`.
-- `.gitignore` re-includes `CLAUDE.md` and `AGENTS.md`; keep that only if the agent guide is meant
-  to be public.
+- `LICENSE` (none yet): public without one means "all rights reserved".
+- The repo root *is* the code directory now, so `README.md` is at the root GitHub renders.
+- The agent guide (`CLAUDE.md`, `AGENTS.md`) lives outside the repo, so it is not published; `.gitignore`
+  no longer needs to re-include it. Decide whether it should move in.
 
-## 3. Rename to priestsh
+## 3. Rename to priestsh (done)
 
-The code, tests and docs still say autossh: `autossh.py`, `test_autossh.py`, logger `autossh`,
-`~/.local/log/autossh.log`, the lock dir `~/.local/state/autossh`, the compose service and
-`Dockerfile.autossh`, `autossh.service.example`, the README title, `--version`'s output. Decide the
-new names. Renaming the lock dir changes behaviour: an old and a renamed copy of the same tunnel on
-one host no longer see each other's lock (the stale-only cleanup still keeps them from fighting).
+Everything said priestsh now: `priestsh.py`, `test_priestsh.py`, the logger, `priestsh.log`, the lock
+dir `~/.local/state/priestsh`, the compose service, `Dockerfile.priestsh`, `priestsh.service.example`,
+the README and `--version`'s output. The references to the C tool `autossh` and its `AUTOSSH_GATETIME`
+are kept: they name another program.
+
+Behaviour that moved with the names: the lock dir and the log file. An old copy of the tool
+(`autossh.py`) and a new one on the same host no longer share a lock or a log, so they can run side by
+side; the stale-only cleanup still keeps them from fighting over the remote port.
 
 ## 4. Packaging
 
 - `pyproject.toml` with a console entry point; dependencies `fabric`, `paramiko`, `invoke` with
   lower bounds set to versions actually tested.
-- Decide the layout: `priestsh/priestsh/` suggests an importable package, while the guide says to
-  keep a single file (a single-module distribution can satisfy both).
+- The layout is already right for a single-module distribution: `priestsh.py` sits at the repo root,
+  which is what the guide's "keep it one file" asks for.
 - `--version` derives from git (tag/describe/commit, else the file's sha256). Add tags once there
   is a release.
 

@@ -1,6 +1,6 @@
-# Example systemd unit for autossh.py — the external "run forever" guarantee.
+# Example systemd unit for priestsh.py — the external "run forever" guarantee.
 #
-# autossh.py already retries forever in-process (no give-up path; backoff capped
+# priestsh.py already retries forever in-process (no give-up path; backoff capped
 # at 60s; conn.open() bounded by CONNECT_TIMEOUT). This unit recovers the cases
 # in-process logic structurally CANNOT: a hung paramiko thread, an OOM-kill, a
 # segfault, or a host reboot. With Restart=always the tunnel comes back no matter
@@ -8,28 +8,28 @@
 #
 # --- Install (per-user; no root, uses your own ~/.ssh) -----------------------
 #   mkdir -p ~/.config/systemd/user
-#   cp autossh.service.example ~/.config/systemd/user/autossh-myserver.service
-#   $EDITOR ~/.config/systemd/user/autossh-myserver.service   # fix ExecStart
+#   cp priestsh.service.example ~/.config/systemd/user/priestsh-myserver.service
+#   $EDITOR ~/.config/systemd/user/priestsh-myserver.service   # fix ExecStart
 #   systemctl --user daemon-reload
-#   systemctl --user enable --now autossh-myserver
+#   systemctl --user enable --now priestsh-myserver
 #   loginctl enable-linger "$USER"        # keep running after logout / on boot
-#   journalctl --user -u autossh-myserver -f
+#   journalctl --user -u priestsh-myserver -f
 #
 # --- Or system-wide ----------------------------------------------------------
-#   sudo cp autossh.service.example /etc/systemd/system/autossh-myserver.service
+#   sudo cp priestsh.service.example /etc/systemd/system/priestsh-myserver.service
 #   # add  User=<you>  under [Service], then:
-#   sudo systemctl enable --now autossh-myserver
+#   sudo systemctl enable --now priestsh-myserver
 
 [Unit]
-Description=autossh.py persistent SSH tunnel
+Description=priestsh.py persistent SSH tunnel
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-# Edit the path to autossh.py and the tunnel args for your case.
+# Edit the path to priestsh.py and the tunnel args for your case.
 # Example: reverse-tunnel remote port 12345 -> local 22 on host alias myserver.
-ExecStart=/usr/bin/python3 /opt/autossh/autossh.py -H myserver -l 22 -r 12345
+ExecStart=/usr/bin/python3 /opt/priestsh/priestsh.py -H myserver -l 22 -r 12345
 Restart=always
 RestartSec=5
 KillSignal=SIGTERM

@@ -23,7 +23,7 @@ RUN mkdir -p /ssh-keys
 # Copy keys to the shared volume mount point (entrypoint will do the actual copy)
 COPY <<'ENTRYPOINT' /entrypoint.sh
 #!/bin/sh
-# Copy keys to shared volume so the autossh container can use them
+# Copy keys to shared volume so the priestsh container can use them
 cp /home/testuser/.ssh/id_ed25519 /ssh-keys/id_ed25519
 cp /home/testuser/.ssh/id_ed25519.pub /ssh-keys/id_ed25519.pub
 chmod 644 /ssh-keys/id_ed25519

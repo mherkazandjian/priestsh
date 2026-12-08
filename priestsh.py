@@ -71,7 +71,7 @@ Failure recovery (innermost -> outermost):
     backoff, as a standby.
     Not done on a layer-1 recreate inside a live session, where the holder
     may be that session itself.
-    One copy per tunnel per host: a lock in ~/.local/state/autossh refuses a
+    One copy per tunnel per host: a lock in ~/.local/state/priestsh refuses a
     second.
     SIGTERM / SIGHUP / Ctrl-C exit cleanly.
     The script should **never** crash/die under normal operation.
@@ -93,10 +93,10 @@ Pre-requisites:
 
 Usage examples:
     # reverse (default):  ssh -R 12345:localhost:22 my.server.org
-    python autossh.py -H my.server.org -l 22 -r 12345
+    python priestsh.py -H my.server.org -l 22 -r 12345
 
     # forward:            ssh -L 8080:localhost:80 my.server.org
-    python autossh.py -m forward -H my.server.org -l 8080 -r 80
+    python priestsh.py -m forward -H my.server.org -l 8080 -r 80
 </description>
 """
 import os
@@ -123,7 +123,7 @@ from paramiko.config import SSHConfig
 from paramiko.ssh_exception import SSHException
 
 
-logger = logging.getLogger("autossh")
+logger = logging.getLogger("priestsh")
 
 
 # ---------------------------------------------------------------------------
@@ -143,7 +143,7 @@ LOCAL_LISTEN_BACKLOG = 128        # forward mode: pending local connections the 
 REMOTE_OPEN_TIMEOUT = 5           # s; forward mode: open a forwarded connection's channel on the remote
 ACCEPT_POLL = 1                   # s; forward mode: how long the accept thread waits for a client
 UNREACHABLE_WARN_EVERY = 60       # s; at most one "target unreachable" warning per this
-LOCK_DIR = "~/.local/state/autossh"  # one lock file per tunnel: refuses a second copy on this host
+LOCK_DIR = "~/.local/state/priestsh"  # one lock file per tunnel: refuses a second copy on this host
 
 
 # ---------------------------------------------------------------------------
@@ -434,7 +434,7 @@ def reverse_forward(conn, remote_port, local_port, local_host="localhost"):
         # Runs in paramiko's transport thread: must neither block nor raise.
         try:
             threading.Thread(target=connect, args=(channel,), daemon=True,
-                             name="autossh-forward-connect").start()
+                             name="priestsh-forward-connect").start()
         except Exception as exc:
             logger.warning("cannot handle a forwarded connection: %s", exc)
 
@@ -596,7 +596,7 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
                 try:
                     threading.Thread(target=serve, args=(client, addr),
                                      daemon=True,
-                                     name="autossh-forward-serve").start()
+                                     name="priestsh-forward-serve").start()
                 except Exception as exc:
                     client.close()
                     logger.warning("cannot handle a forwarded connection: %s", exc)
@@ -610,7 +610,7 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
         listener.bind((local_host, local_port))
         listener.listen(LOCAL_LISTEN_BACKLOG)
         acceptor = threading.Thread(target=accept_loop, daemon=True,
-                                    name="autossh-forward-accept")
+                                    name="priestsh-forward-accept")
         acceptor.start()
     except BaseException:
         # No half-open forward: nothing may be left bound or waiting.
@@ -1294,7 +1294,7 @@ def acquire_instance_lock(mode, remote_host, local_port, remote_port, lock_dir=N
         fobj.seek(0)
         holder = fobj.read().strip() or "?"
         fobj.close()
-        raise SystemExit(f"autossh: this tunnel is already running "
+        raise SystemExit(f"priestsh: this tunnel is already running "
                          f"(pid {holder}, lock {path})")
     except OSError as exc:
         fobj.close()
@@ -1323,7 +1323,7 @@ def setup_logging():
 
     log_dir = os.path.expanduser("~/.local/log")
     os.makedirs(log_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, "autossh.log")
+    log_file = os.path.join(log_dir, "priestsh.log")
     file_handler = logging.FileHandler(log_file)
     file_handler.setLevel(logging.DEBUG)
     file_handler.setFormatter(logging.Formatter(log_format, datefmt=log_date_format))
@@ -1373,7 +1373,7 @@ def _resolve_version():
     The git lookup is anchored to the directory of __file__ (NOT the cwd), so a
     deployed copy run from elsewhere resolves its own repo or falls back to a
     checksum — running it from $HOME won't accidentally describe some unrelated
-    repo. "dirty" is FILE-level (is autossh.py itself modified?), the honest
+    repo. "dirty" is FILE-level (is priestsh.py itself modified?), the honest
     signal for a single-file tool, rather than repo-level.
 
     Precedence — tag/describe -> commit hash -> file checksum:
@@ -1414,12 +1414,12 @@ def parse_cli_args():
         epilog=(
             "examples:\n"
             "  reverse tunnel (default):\n"
-            "    python autossh.py -H my.server.org -u alice -l 22 -r 12345 -i 5 -c 3\n"
+            "    python priestsh.py -H my.server.org -u alice -l 22 -r 12345 -i 5 -c 3\n"
             "    equivalent ssh command:\n"
             "      ssh -N -R 12345:localhost:22 alice@my.server.org\n"
             "\n"
             "  forward tunnel:\n"
-            "    python autossh.py -m forward -H my.server.org -u alice -l 8080 -r 80\n"
+            "    python priestsh.py -m forward -H my.server.org -u alice -l 8080 -r 80\n"
             "    equivalent ssh command:\n"
             "      ssh -N -L 8080:localhost:80 alice@my.server.org\n"
             "\n"
@@ -1428,7 +1428,7 @@ def parse_cli_args():
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("-V", "--version", action="version",
-                        version=f"autossh {version}")
+                        version=f"priestsh {version}")
     parser.add_argument("-H", "--remote-host", required=True,
                         help="remote server hostname or IP")
     parser.add_argument("-u", "--remote-user", default=None,

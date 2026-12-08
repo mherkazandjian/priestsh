@@ -6,7 +6,7 @@ install:
 	pip install fabric paramiko invoke pytest pytest-timeout requests
 
 test:
-	pytest test_autossh.py -v
+	pytest test_priestsh.py -v
 
 # ── docker integration tests ──────────────────────────────────────────────────
 
@@ -14,7 +14,7 @@ docker-build:
 	docker compose build
 
 docker-test: docker-build
-	docker compose run --rm autossh
+	docker compose run --rm priestsh
 
 docker-clean:
 	docker compose down -v --remove-orphans

@@ -1,4 +1,4 @@
-# autossh
+# priestsh
 
 A Python script that creates and maintains a persistent SSH tunnel —
 **reverse by default, or forward with `-m forward`**. It survives network
@@ -8,7 +8,7 @@ with exponential backoff.
 ## How it works
 
 1. Parses CLI arguments and reads `~/.ssh/config` (including `~/.ssh/config.d/*`).
-2. Takes a per-tunnel lock in `~/.local/state/autossh/`, so a second copy of the
+2. Takes a per-tunnel lock in `~/.local/state/priestsh/`, so a second copy of the
    same tunnel on the same host is refused (it exits naming the first's pid).
 3. Opens an SSH connection via [Fabric](https://www.fabfile.org/).
 4. Reverse mode, on that connection and before asking for the forward: frees
@@ -67,16 +67,16 @@ make install
 
 ```bash
 # minimal (reverse)
-python autossh.py -H my.server.org -l 22 -r 12345
+python priestsh.py -H my.server.org -l 22 -r 12345
 
 # all options (reverse)
-python autossh.py -H my.server.org -u alice -l 22 -r 12345 -i 5 -c 3 -g 30
+python priestsh.py -H my.server.org -u alice -l 22 -r 12345 -i 5 -c 3 -g 30
 
 # forward tunnel (ssh -L)
-python autossh.py -m forward -H my.server.org -l 8080 -r 80
+python priestsh.py -m forward -H my.server.org -l 8080 -r 80
 
 # print version and exit
-python autossh.py --version
+python priestsh.py --version
 ```
 
 | Flag | Long form | Default | Description |
@@ -91,7 +91,7 @@ python autossh.py --version
 | `-g` | `--gate-time` | `30` | Min seconds a session must stay up before the backoff resets (anti fast-flap) |
 | `-V` | `--version` | | Print version (git describe / `sha256`) and exit |
 
-Logs are written to `~/.local/log/autossh.log` (DEBUG) and stderr (INFO).
+Logs are written to `~/.local/log/priestsh.log` (DEBUG) and stderr (INFO).
 
 ## Running tests
 
@@ -101,7 +101,7 @@ Logs are written to `~/.local/log/autossh.log` (DEBUG) and stderr (INFO).
 make test
 ```
 
-Runs `test_autossh.py` with pytest. No SSH connection required — all network
+Runs `test_priestsh.py` with pytest. No SSH connection required — all network
 calls are mocked.
 
 ### Integration tests (Docker)
@@ -112,7 +112,7 @@ The integration suite spins up three containers:
 |-----------|------|
 | `sshd` | OpenSSH server (Alpine) — generates a fresh keypair on first start |
 | `toxiproxy` | Network fault injector (Shopify toxiproxy) |
-| `autossh` | Runs `test_integration.py` against the other two |
+| `priestsh` | Runs `test_integration.py` against the other two |
 
 ```bash
 # build images and run the full integration suite
@@ -125,18 +125,18 @@ make docker-build
 make docker-clean
 ```
 
-The autossh container connects through toxiproxy so that the tests can
+The priestsh container connects through toxiproxy so that the tests can
 inject latency, connection resets, and bandwidth limits to verify reconnection
 behaviour.
 
 ## Project structure
 
 ```
-autossh.py            # main script
-test_autossh.py       # unit tests (mocked)
-test_integration.py   # integration tests (Docker only)
-Dockerfile.autossh    # image that runs the integration tests
-Dockerfile.sshd       # OpenSSH server image
-docker-compose.yml    # wires up sshd + toxiproxy + autossh
-Makefile              # install / test / docker-test targets
+priestsh.py             # main script
+test_priestsh.py        # unit tests (mocked)
+test_integration.py     # integration tests (Docker only)
+Dockerfile.priestsh     # image that runs the integration tests
+Dockerfile.sshd         # OpenSSH server image
+docker-compose.yml      # wires up sshd + toxiproxy + priestsh
+Makefile                # install / test / docker-test targets
 ```

@@ -26,10 +26,10 @@ services:
       timeout: 3s
       retries: 10
 
-  autossh:
+  priestsh:
     build:
       context: .
-      dockerfile: Dockerfile.autossh
+      dockerfile: Dockerfile.priestsh
     depends_on:
       toxiproxy:
         condition: service_healthy
