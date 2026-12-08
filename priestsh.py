@@ -758,8 +758,11 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
                     return
                 if wake_r.fileno() in events or state["closed"]:
                     return
-                if listener.fileno() not in events:
-                    continue
+                # No "is the listener in events" check here on purpose: a
+                # non-blocking listener makes accept() raise EAGAIN when
+                # nothing is pending, and that path is the one that must not
+                # end the loop. Two ways to skip a syscall would leave both
+                # untested -- each makes the other unreachable.
                 try:
                     client, addr = listener.accept()
                 except BlockingIOError:         # nothing pending after all
