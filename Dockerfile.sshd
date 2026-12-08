@@ -36,11 +36,16 @@ exec /usr/sbin/sshd -D -e
 ENTRYPOINT
 RUN chmod +x /entrypoint.sh
 
-# Configure sshd — replace any existing directives (commented or not)
+# Configure sshd — replace any existing directives (commented or not).
+# MaxStartups is raised for the forward-mode tests: they open many connections
+# through one -L forward at once, and the default (10 unauthenticated, then a
+# rising drop rate) ends most of their relays at random, which would make the
+# teardown they measure depend on luck.
 RUN sed -i '/^#\?PasswordAuthentication/c\PasswordAuthentication no' /etc/ssh/sshd_config \
     && sed -i '/^#\?PubkeyAuthentication/c\PubkeyAuthentication yes' /etc/ssh/sshd_config \
     && sed -i '/^#\?GatewayPorts/c\GatewayPorts yes' /etc/ssh/sshd_config \
     && sed -i '/^#\?AllowTcpForwarding/c\AllowTcpForwarding yes' /etc/ssh/sshd_config \
+    && sed -i '/^#\?MaxStartups/c\MaxStartups 200:30:200' /etc/ssh/sshd_config \
     && sed -i '/^#\?X11Forwarding/c\X11Forwarding no' /etc/ssh/sshd_config
 
 EXPOSE 22

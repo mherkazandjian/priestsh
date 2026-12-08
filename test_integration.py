@@ -35,6 +35,13 @@ SSH_KEY_VOLUME_PATH = os.environ.get("SSH_KEY_PATH", "/ssh-keys/id_ed25519")
 SSH_USER = os.environ.get("SSH_USER", "testuser")
 REMOTE_PORT = int(os.environ.get("REMOTE_PORT", "19999"))
 LOCAL_PORT = int(os.environ.get("LOCAL_PORT", "22"))
+# Forward mode (-L): the port the copy listens on here, the sshd container's
+# own ssh port as a target that accepts and then stays quiet, and a port
+# nothing listens on (a dead remote target).
+FORWARD_LOCAL_PORT = int(os.environ.get("FORWARD_LOCAL_PORT", "18080"))
+FORWARD_TARGET_PORT = 22
+FORWARD_DEAD_PORT = int(os.environ.get("FORWARD_DEAD_PORT", "19997"))
+IDLE_CONNECTIONS = 32
 
 PROXY_NAME = "sshd_proxy"
 PROXY_LISTEN = "0.0.0.0:22"
@@ -95,6 +102,11 @@ def reverse_tunnel_reachable():
     """Check if the reverse tunnel port is listening on sshd."""
     result = run_on_sshd(f"nc -zv localhost {REMOTE_PORT}")
     return result.returncode == 0
+
+
+def remote_port_free(port):
+    """True if nothing listens on <port> on the sshd container."""
+    return run_on_sshd(f"nc -zv localhost {port}").returncode != 0
 
 
 # ---------------------------------------------------------------------------
@@ -307,12 +319,14 @@ def write_ssh_config():
             )
 
 
-def start_autossh(host, log_path):
+def start_autossh(host, log_path, mode="reverse", local_port=None, remote_port=None):
     """autossh.py with its stderr in a file the test can read while it runs."""
     with open(log_path, "w") as log:
         return subprocess.Popen(
-            ["python", "autossh.py", "-H", host, "-u", SSH_USER,
-             "-l", str(LOCAL_PORT), "-r", str(REMOTE_PORT), "-i", "5", "-c", "2"],
+            ["python", "autossh.py", "-m", mode, "-H", host, "-u", SSH_USER,
+             "-l", str(LOCAL_PORT if local_port is None else local_port),
+             "-r", str(REMOTE_PORT if remote_port is None else remote_port),
+             "-i", "5", "-c", "2"],
             stdout=subprocess.DEVNULL, stderr=log)
 
 
@@ -624,6 +638,85 @@ class TestTwoCopiesNeverFight:
             stop_autossh(a)
             if b is not None:
                 stop_autossh(b)
+
+
+class TestForwardIdleTeardown:
+    """Forward mode with a dozen-plus idle forwarded connections. fabric's
+    TunnelManager stops its relay threads one at a time and joins each (an idle
+    one notices within its 1 s select timeout), so tearing the forward down
+    overruns REPLY_TIMEOUT on a healthy link: the teardown watchdog closes the
+    transport and a layer-1 recreate becomes a layer-2 reconnect. Every relay
+    must be told to stop first, and then joined -- about a second in total."""
+
+    def test_teardown_of_many_idle_connections_is_fast(self, tmp_path):
+        write_ssh_config()
+        log = tmp_path / "autossh.log"
+        # The remote's own sshd is the target: it takes every forwarded
+        # connection and then says nothing, so each relay sits idle.
+        proc = start_autossh("toxiproxy", log, mode="forward",
+                             local_port=FORWARD_LOCAL_PORT,
+                             remote_port=FORWARD_TARGET_PORT)
+        clients = []
+        try:
+            wait_until(lambda: tcp_port_open("127.0.0.1", FORWARD_LOCAL_PORT),
+                       timeout=45, interval=2, description="the local listener")
+            for _ in range(IDLE_CONNECTIONS):
+                clients.append(socket.create_connection(
+                    ("127.0.0.1", FORWARD_LOCAL_PORT), timeout=5))
+            time.sleep(2)                       # every relay is up and idle
+            took = stop_autossh(proc, timeout=30)
+            text = read_log(log)
+            assert took is not None and took < 6, (
+                f"SIGTERM took {took}s with {IDLE_CONNECTIONS} idle connections "
+                f"(None = had to be killed)\n{text[-2000:]}")
+            assert "did not finish" not in text, text[-2000:]
+        finally:
+            for client in clients:
+                client.close()
+            stop_autossh(proc)
+
+
+class TestForwardRemoteTargetDown:
+    """ssh -L with the remote target down. fabric opened each forwarded
+    connection's channel inline in its accept loop with no error handling, so
+    the ChannelException ended the TunnelManager thread: invoke's thread
+    wrapper keeps the dead thread's frame -- and so the listening socket -- so
+    the port stayed bound with nobody accepting, and the forward's exit then
+    re-raised the stored exception. A failed open must close just that client
+    (what ssh -L does), and the SSH session must stay up."""
+
+    def test_a_dead_remote_target_closes_only_that_connection(self, tmp_path):
+        write_ssh_config()
+        if not remote_port_free(FORWARD_DEAD_PORT):
+            pytest.skip(f"something listens on {FORWARD_DEAD_PORT} on the sshd "
+                        f"container, so it is not a dead target")
+        log = tmp_path / "autossh.log"
+        proc = start_autossh("toxiproxy", log, mode="forward",
+                             local_port=FORWARD_LOCAL_PORT,
+                             remote_port=FORWARD_DEAD_PORT)
+        try:
+            wait_until(lambda: tcp_port_open("127.0.0.1", FORWARD_LOCAL_PORT),
+                       timeout=45, interval=2, description="the local listener")
+            for _ in range(3):
+                client = socket.create_connection(
+                    ("127.0.0.1", FORWARD_LOCAL_PORT), timeout=5)
+                client.settimeout(10)
+                try:
+                    data = client.recv(16)
+                except TimeoutError as exc:
+                    pytest.fail(f"the connection was accepted and then hung "
+                                f"({exc}): nothing is accepting on the forward\n"
+                                f"{read_log(log)[-2000:]}")
+                assert data == b"", f"the dead target answered: {data!r}"
+                client.close()
+            time.sleep(25)                      # > 2 tunnel checks
+            text = read_log(log)
+            assert "cannot reach the remote" in text, text[-3000:]
+            assert text.count("connecting to host") == 1, (
+                f"the SSH session was re-established\n{text[-3000:]}")
+            assert proc.poll() is None, "autossh process should still be running"
+        finally:
+            stop_autossh(proc)
 
 
 class TestLocalServiceDown:

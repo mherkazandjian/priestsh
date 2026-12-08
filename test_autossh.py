@@ -367,7 +367,7 @@ class TestForwardStrategyPreflightBind:
         finally:
             holder.close()
 
-    def test_open_calls_forward_local_when_port_is_free(self):
+    def test_open_uses_local_forward_when_port_is_free(self):
         # Find an actually-free port, then immediately use it.
         import socket as _socket
         probe = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
@@ -377,9 +377,10 @@ class TestForwardStrategyPreflightBind:
 
         strategy = ForwardTunnelStrategy(local_port=free_port, remote_port=80)
         conn = MagicMock()
-        strategy.open(conn)
-        conn.forward_local.assert_called_once_with(
-            local_port=free_port, remote_host="localhost", remote_port=80)
+        with patch("autossh.local_forward") as forward:
+            strategy.open(conn)
+        forward.assert_called_once_with(conn, local_port=free_port, remote_port=80)
+        conn.forward_local.assert_not_called()
 
 
 # ===================================================================
@@ -1182,6 +1183,156 @@ class TestReverseForward:
             with real_reverse_forward(conn, 8000, 1):
                 pass
         conn.transport.cancel_port_forward.assert_not_called()
+
+
+# ===================================================================
+# 7e3. local_forward: a dead or slow remote target must not kill the forward
+# ===================================================================
+
+def _listens(port, timeout=2):
+    """True if something accepts a connection on 127.0.0.1:<port>."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+class _FakeTransport:
+    """A paramiko Transport stand-in for local_forward: ``open_channel`` hands
+    back a socket whose far end is a local test service -- fabric's ``Tunnel``
+    only needs fileno/recv/sendall/close, so a socket passes for a channel --
+    and records how it was asked to open one."""
+
+    def __init__(self, target=None, refuse=False, slow_first=False):
+        self.target = target            # where a channel is connected to
+        self.refuse = refuse            # the remote refuses (target down)
+        self.slow_first = slow_first    # the first open waits for ``gate``
+        self.gate = None
+        self.calls = []
+
+    def open_channel(self, kind, dest_addr=None, src_addr=None, timeout=None):
+        self.calls.append((kind, dest_addr, src_addr, timeout))
+        if self.slow_first and len(self.calls) == 1:
+            assert self.gate.wait(5), "the test never released the open"
+        if self.refuse:
+            raise SSHException("channel open failure: connect failed")
+        return socket.create_connection(self.target, timeout=5)
+
+
+class TestLocalForward:
+    """fabric's forward_local opened each forwarded connection's channel inline
+    in its accept loop, with no error handling: a refused remote target ended
+    the TunnelManager thread -- leaving the port bound with nobody accepting --
+    and the forward's exit then re-raised the stored exception. One slow open
+    blocked every other new connection, and the teardown stopped the relays one
+    at a time. The clients are driven as real local sockets here; a fake
+    transport stands in for paramiko."""
+
+    @staticmethod
+    def _client(port):
+        client = socket.create_connection(("127.0.0.1", port), timeout=5)
+        client.settimeout(5)
+        return client
+
+    def _open(self, port, target=None, refuse=False, slow_first=False):
+        transport = _FakeTransport(target=target, refuse=refuse, slow_first=slow_first)
+        conn = MagicMock()
+        conn.transport = transport
+        cm = autossh.local_forward(conn, port, 8000)
+        cm.__enter__()
+        return transport, cm
+
+    def test_listens_until_torn_down_and_frees_the_port(self):
+        # A layer-1 recreate rebinds the same port, so teardown must close the
+        # listener, not just stop accepting on it.
+        port = _refusing_port()
+        _, cm = self._open(port)
+        assert _listens(port)
+        cm.__exit__(None, None, None)
+        assert not _listens(port)
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", port))       # EADDRINUSE if it outlived us
+        probe.close()
+
+    def test_a_connection_is_relayed_to_the_remote_target(self):
+        server = _EchoServer()
+        port = _refusing_port()
+        transport, cm = self._open(port, target=("127.0.0.1", server.port))
+        client = self._client(port)
+        client.sendall(b"ping")
+        assert client.recv(10) == b"ping"
+        cm.__exit__(None, None, None)
+        server.close()
+        kind, dest, src, timeout = transport.calls[0]
+        assert kind == "direct-tcpip"
+        assert dest == ("localhost", 8000)
+        assert src[0] == "127.0.0.1"           # the client's own address
+        assert timeout == autossh.REMOTE_OPEN_TIMEOUT
+
+    def test_a_refused_remote_target_closes_only_that_connection(self, caplog):
+        port = _refusing_port()
+        _, cm = self._open(port, refuse=True)
+        with caplog.at_level(logging.WARNING, logger="autossh"):
+            for _ in range(2):
+                client = self._client(port)
+                assert client.recv(16) == b"", "the client was left hanging"
+                assert _listens(port), "the listener stopped accepting"
+        warnings = [r for r in caplog.records
+                    if "cannot reach the remote" in r.getMessage()]
+        assert len(warnings) == 1
+        assert "the tunnel stays up" in caplog.text
+        cm.__exit__(None, None, None)
+
+    def test_a_slow_remote_open_does_not_block_other_clients(self):
+        # fabric opened the channel in the accept loop, so one stalled peer
+        # stalled every new connection behind it.
+        server = _EchoServer()
+        gate = threading.Event()
+        port = _refusing_port()
+        transport, cm = self._open(port, target=("127.0.0.1", server.port),
+                                   slow_first=True)
+        transport.gate = gate
+        stuck = self._client(port)             # its open is held
+        assert _wait_for(lambda: transport.calls)
+        client = self._client(port)            # this one must still be served
+        client.sendall(b"ping")
+        assert client.recv(10) == b"ping"
+        gate.set()
+        assert stuck.recv(16) == b""           # and the stalled one is closed
+        cm.__exit__(None, None, None)
+        server.close()
+
+    def test_teardown_stops_all_relays_together(self):
+        # Each idle relay notices its stop flag within 1 s; stopped one by one
+        # (fabric) 8 idle relays take ~4 s, together ~1 s.
+        server = _EchoServer()
+        port = _refusing_port()
+        _, cm = self._open(port, target=("127.0.0.1", server.port))
+        clients = [self._client(port) for _ in range(8)]
+        assert _wait_for(lambda: server.accepted == 8)
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        cm.__exit__(None, None, None)
+        took = time.monotonic() - t0
+        assert took < 2.5, f"teardown took {took:.1f}s"
+        for client in clients:
+            client.close()
+        server.close()
+
+    def test_a_connection_finishing_after_teardown_is_closed(self):
+        server = _EchoServer()
+        gate = threading.Event()
+        port = _refusing_port()
+        transport, cm = self._open(port, target=("127.0.0.1", server.port),
+                                   slow_first=True)
+        transport.gate = gate
+        stuck = self._client(port)
+        assert _wait_for(lambda: transport.calls)
+        cm.__exit__(None, None, None)          # torn down while it is opening
+        gate.set()
+        assert stuck.recv(16) == b"", "a relay was started after the teardown"
+        server.close()
 
 
 # ===================================================================
