@@ -1,0 +1,22 @@
+FROM python:3.12-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        openssh-client \
+        netcat-openbsd \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir \
+    fabric \
+    paramiko \
+    invoke \
+    pytest \
+    pytest-timeout \
+    requests
+
+WORKDIR /app
+
+COPY autossh.py test_integration.py ./
+
+# Default: run integration tests
+CMD ["pytest", "test_integration.py", "-v", "-x", "--timeout=300"]

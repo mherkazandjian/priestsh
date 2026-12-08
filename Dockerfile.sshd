@@ -1,0 +1,48 @@
+FROM alpine:3.20
+
+RUN apk add --no-cache openssh-server netcat-openbsd sudo iproute2
+
+# Generate host keys
+RUN ssh-keygen -A
+
+# Create test user with SSH key auth
+RUN adduser -D -s /bin/ash testuser \
+    && passwd -u testuser \
+    && mkdir -p /home/testuser/.ssh \
+    && chmod 700 /home/testuser/.ssh
+
+# Generate a keypair for the test user
+RUN ssh-keygen -t ed25519 -f /home/testuser/.ssh/id_ed25519 -N "" \
+    && cat /home/testuser/.ssh/id_ed25519.pub > /home/testuser/.ssh/authorized_keys \
+    && chmod 600 /home/testuser/.ssh/authorized_keys \
+    && chown -R testuser:testuser /home/testuser/.ssh
+
+# Create a directory for sharing keys with other containers
+RUN mkdir -p /ssh-keys
+
+# Copy keys to the shared volume mount point (entrypoint will do the actual copy)
+COPY <<'ENTRYPOINT' /entrypoint.sh
+#!/bin/sh
+# Copy keys to shared volume so the autossh container can use them
+cp /home/testuser/.ssh/id_ed25519 /ssh-keys/id_ed25519
+cp /home/testuser/.ssh/id_ed25519.pub /ssh-keys/id_ed25519.pub
+chmod 644 /ssh-keys/id_ed25519
+chmod 644 /ssh-keys/id_ed25519.pub
+
+# Allow testuser to use sudo for ss/kill (needed by RemoteCleanup)
+echo "testuser ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/testuser
+
+exec /usr/sbin/sshd -D -e
+ENTRYPOINT
+RUN chmod +x /entrypoint.sh
+
+# Configure sshd — replace any existing directives (commented or not)
+RUN sed -i '/^#\?PasswordAuthentication/c\PasswordAuthentication no' /etc/ssh/sshd_config \
+    && sed -i '/^#\?PubkeyAuthentication/c\PubkeyAuthentication yes' /etc/ssh/sshd_config \
+    && sed -i '/^#\?GatewayPorts/c\GatewayPorts yes' /etc/ssh/sshd_config \
+    && sed -i '/^#\?AllowTcpForwarding/c\AllowTcpForwarding yes' /etc/ssh/sshd_config \
+    && sed -i '/^#\?X11Forwarding/c\X11Forwarding no' /etc/ssh/sshd_config
+
+EXPOSE 22
+
+ENTRYPOINT ["/entrypoint.sh"]
