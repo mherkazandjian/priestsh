@@ -101,12 +101,28 @@ side; the stale-only cleanup still keeps them from fighting over the remote port
 - `ss` is Linux-only: on another remote OS the cleanup finds nothing. Detect that and log once.
 - OpenSSH renamed its per-session process (`sshd` to `sshd-session` in 9.8). Keep
   `RemoteCleanup.SSHD_NAMES` current.
-- A reverse health probe that times out leaks a channel on the remote: paramiko sends no CLOSE for an
+- **The reverse probe fails the same way on a busy link, and that one is on `main`.** Its
+  `direct-tcpip` open is bounded by `probe_timeout` (2 s), and the open queues behind the tunnel's own
+  data: measured at 512 KiB/s, three checks in a row returned False in 2.17-2.19 s each, each leaving a
+  `Success for unrequested channel! [??]` orphan, and each followed by a layer-1 recreate whose teardown
+  cuts every relay -- including the transfer that caused the delay. Same fix family as the forward's:
+  a `REPLY_TIMEOUT`-sized bound, or the counting model below.
+- A reverse probe that times out also leaks a channel on the remote: paramiko sends no CLOSE for an
   abandoned open and hands back no handle when it times out, so there is nothing to close when the
   confirmation arrives late. It is bounded -- three failed checks escalate to a reconnect, which ends the
-  session and every orphan with it -- and it only accumulates while latency hovers around
-  `probe_timeout`. Fixing it means tracking pending probes ourselves; forward mode does not have this
-  problem, since its listener is local and its check no longer opens a channel at all.
+  session and every orphan with it -- but it is not rare: with a bulk transfer running, every check
+  leaks one (see the bullet above). Fixing it means tracking pending probes ourselves.
+- The forward's health check opens a channel on the remote too -- one per check, because the local
+  connect is served like any client and the remote then connects to the target. When the target is an
+  sshd, every check leaves a pre-auth "connection closed" line in that sshd's log. Fabric did the same,
+  so it is not new, but this project otherwise guards the auth log.
+- The forward probe's bound is a threshold, not a cure. At `REPLY_TIMEOUT` (10 s) a link survives until
+  its keep-alive round trip exceeds that -- about 128 KiB/s of busy uplink. OpenSSH's model does not
+  have the threshold: `ServerAliveCountMax` counts keep-alives sent "without receiving any messages
+  back", so a busy link never trips it. paramiko exposes no "last packet received"; the closest
+  equivalent is one outstanding request in a helper thread, declared dead only after
+  `STALE_AFTER_KEEPALIVES * keep_alive_interval` -- the horizon the remote-side cleanup already uses to
+  call our session stale.
 - Relays above fd 1023: fabric's `Tunnel` waits with `select`, which raises `ValueError` for a descriptor
   at or above 1024, so a process that raises its fd limit and then passes that many can have forwarded
   connections reset under it. The accept loop moved to `poll` for this reason; the relay is fabric's, and
