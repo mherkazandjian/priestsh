@@ -644,9 +644,15 @@ class TestForwardIdleTeardown:
     """Forward mode with a dozen-plus idle forwarded connections. fabric's
     TunnelManager stops its relay threads one at a time and joins each (an idle
     one notices within its 1 s select timeout), so tearing the forward down
-    overruns REPLY_TIMEOUT on a healthy link: the teardown watchdog closes the
-    transport and a layer-1 recreate becomes a layer-2 reconnect. Every relay
-    must be told to stop first, and then joined -- about a second in total."""
+    overruns REPLY_TIMEOUT on a healthy link. Every relay must be told to stop
+    first, and then joined -- about a second in total.
+
+    What this measures is SIGTERM against a live forward with idle relays, which
+    is the exit path. It is *not* a layer-1 recreate: nothing outside the process
+    can force one in forward mode (the health check is a local connect to the
+    listener, which is inside it). The recreate's own failure -- rebinding a port
+    this forward's teardown left a TIME-WAIT socket on -- is pinned at the unit
+    level instead, by TestForwardStrategyPreflightBind in test_priestsh.py."""
 
     def test_teardown_of_many_idle_connections_is_fast(self, tmp_path):
         write_ssh_config()
