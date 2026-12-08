@@ -1,0 +1,1873 @@
+"""Tests for autossh.py — persistent SSH tunnel (reverse + forward)."""
+
+import os
+import sys
+import time
+import socket
+import signal
+import logging
+import threading
+from io import StringIO
+from unittest.mock import patch, MagicMock, call, mock_open
+
+from paramiko.ssh_exception import SSHException
+
+import pytest
+
+import autossh
+from autossh import reverse_forward as real_reverse_forward
+from autossh import (
+    parse_cli_args,
+    load_ssh_config,
+    get_connection_details,
+    PersistentTunnel,
+    RemoteCleanup,
+    TunnelCheckFailed,
+    SshConnectionFailed,
+    ForwardRefused,
+    GuardedForward,
+    TransportWatchdog,
+    SshConfigResolver,
+    BackoffPolicy,
+    HealthMonitor,
+    ReverseTunnelStrategy,
+    ForwardTunnelStrategy,
+    make_strategy,
+    _handle_signal,
+    setup_logging,
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _make_tunnel(mode="reverse", **overrides):
+    """Create a PersistentTunnel + strategy with sensible defaults."""
+    defaults = dict(
+        remote_host="myhost",
+        remote_user="alice",
+        local_port=22,
+        remote_port=12345,
+        keep_alive_interval=10,
+        keep_alive_count=3,
+    )
+    defaults.update(overrides)
+    local_port = defaults.pop("local_port")
+    remote_port = defaults.pop("remote_port")
+    strategy = make_strategy(mode, local_port, remote_port)
+    return PersistentTunnel(strategy=strategy, **defaults)
+
+
+def _mock_run_result(stdout="", stderr="", return_code=0):
+    """Return a mock that looks like an invoke Result."""
+    result = MagicMock()
+    result.stdout = stdout
+    result.stderr = stderr
+    result.return_code = return_code
+    return result
+
+
+@pytest.fixture(autouse=True)
+def _reverse_forward_via_conn_mock():
+    """The orchestration tests drive a mock forward context manager on
+    ``conn.forward_remote``; route the reverse strategy's own forward there.
+    reverse_forward itself is tested directly (real_reverse_forward)."""
+    def via_conn(conn, remote_port, local_port, local_host="localhost"):
+        return conn.forward_remote(remote_host="localhost", remote_port=remote_port,
+                                   local_host=local_host, local_port=local_port)
+    with patch("autossh.reverse_forward", side_effect=via_conn):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _no_proxy_gateway():
+    """Keep unit tests hermetic: never let _open_ssh_connection do a real SSH
+    config lookup for ProxyJump. resolve_proxy itself is tested directly."""
+    with patch("autossh.get_proxy_gateway", return_value=None):
+        yield
+
+
+# ===================================================================
+# 1. parse_cli_args
+# ===================================================================
+
+class TestParseCLIArgs:
+    def test_required_args_only(self):
+        with patch("sys.argv", ["prog", "-H", "host1", "-l", "22", "-r", "9999"]):
+            args = parse_cli_args()
+        assert args.remote_host == "host1"
+        assert args.local_port == 22
+        assert args.remote_port == 9999
+        assert args.remote_user is None
+        assert args.mode == "reverse"
+        assert args.keep_alive_interval == 10
+        assert args.keep_alive_count == 3
+        assert args.gate_time == 30
+        assert args.tunnel_check_interval is None
+        assert args.tunnel_check_retries == 3
+        assert args.probe_timeout == 2
+
+    def test_all_args_provided(self):
+        with patch("sys.argv", [
+            "prog",
+            "-H", "host2",
+            "-u", "bob",
+            "-m", "forward",
+            "-l", "2222",
+            "-r", "8888",
+            "-i", "5",
+            "-c", "7",
+            "-g", "45",
+        ]):
+            args = parse_cli_args()
+        assert args.remote_host == "host2"
+        assert args.remote_user == "bob"
+        assert args.mode == "forward"
+        assert args.local_port == 2222
+        assert args.remote_port == 8888
+        assert args.keep_alive_interval == 5
+        assert args.keep_alive_count == 7
+        assert args.gate_time == 45
+
+    def test_missing_required_args(self):
+        with patch("sys.argv", ["prog", "-l", "22"]):
+            with pytest.raises(SystemExit):
+                parse_cli_args()
+
+
+    def test_keep_alive_interval_below_one_is_rejected(self):
+        # -i 0 would make every holder "stale" (stale_after = 0).
+        with patch.object(sys, "argv", ["autossh.py", "-H", "h", "-l", "1", "-r", "2", "-i", "0"]):
+            with pytest.raises(SystemExit):
+                parse_cli_args()
+
+# ===================================================================
+# 2. load_ssh_config
+# ===================================================================
+
+class TestLoadSSHConfig:
+    @patch("autossh.glob.glob", return_value=[])
+    @patch("autossh.os.path.exists")
+    def test_main_config_parsed(self, mock_exists, mock_glob):
+        mock_exists.side_effect = lambda p: p == os.path.expanduser("~/.ssh/config")
+
+        fake_config = StringIO("Host testhost\n  Hostname 1.2.3.4\n  User alice\n")
+        with patch("builtins.open", return_value=fake_config):
+            result = load_ssh_config("testhost")
+
+        assert result.get("hostname") == "1.2.3.4"
+        assert result.get("user") == "alice"
+
+    @patch("autossh.os.path.isfile", return_value=True)
+    @patch("autossh.glob.glob", return_value=["/home/u/.ssh/config.d/extra.conf"])
+    @patch("autossh.os.path.exists", return_value=True)
+    def test_config_d_files_parsed(self, mock_exists, mock_glob, mock_isfile):
+        main_config = StringIO("Host mainhost\n  Hostname 10.0.0.1\n")
+        extra_config = StringIO("Host extrahost\n  Hostname 10.0.0.2\n  User bob\n")
+
+        open_calls = iter([main_config, extra_config])
+        with patch("builtins.open", side_effect=lambda *a, **kw: next(open_calls)):
+            result = load_ssh_config("extrahost")
+
+        assert result.get("hostname") == "10.0.0.2"
+        assert result.get("user") == "bob"
+
+    @patch("autossh.glob.glob", return_value=[])
+    @patch("autossh.os.path.exists", return_value=False)
+    def test_missing_config_files(self, mock_exists, mock_glob):
+        result = load_ssh_config("unknownhost")
+        # SSHConfig.lookup returns the host alias itself when no config matches
+        assert result.get("hostname") == "unknownhost"
+
+    @patch("autossh.glob.glob", return_value=[])
+    @patch("autossh.os.path.exists")
+    def test_parse_error_logged(self, mock_exists, mock_glob):
+        mock_exists.side_effect = lambda p: p == os.path.expanduser("~/.ssh/config")
+        with patch("builtins.open", side_effect=Exception("bad parse")):
+            result = load_ssh_config("anyhost")
+        # Should not crash; falls through to lookup with empty config
+        assert result is not None
+
+
+# ===================================================================
+# 3. get_connection_details
+# ===================================================================
+
+class TestGetConnectionDetails:
+    @patch("autossh.SshConfigResolver.lookup")
+    def test_returns_details_from_config(self, mock_lookup):
+        mock_lookup.return_value = {
+            "hostname": "10.0.0.1",
+            "user": "alice",
+            "identityfile": ["~/.ssh/id_rsa"],
+        }
+        hostname, user, identity_files = get_connection_details("myhost")
+        assert hostname == "10.0.0.1"
+        assert user == "alice"
+        assert identity_files == [os.path.expanduser("~/.ssh/id_rsa")]
+
+    @patch("autossh.SshConfigResolver.lookup")
+    def test_missing_identity_file(self, mock_lookup):
+        mock_lookup.return_value = {"hostname": "10.0.0.1", "user": "alice"}
+        _, _, identity_files = get_connection_details("myhost")
+        assert identity_files is None
+
+    @patch("autossh.SshConfigResolver.lookup")
+    def test_missing_user(self, mock_lookup):
+        mock_lookup.return_value = {
+            "hostname": "10.0.0.1",
+            "identityfile": ["~/.ssh/id_ed25519"],
+        }
+        _, user, _ = get_connection_details("myhost")
+        assert user is None
+
+    @patch("autossh.SshConfigResolver.lookup")
+    def test_identity_files_expanded(self, mock_lookup):
+        mock_lookup.return_value = {
+            "hostname": "h",
+            "user": "u",
+            "identityfile": ["~/keys/mykey", "~/keys/backup"],
+        }
+        _, _, identity_files = get_connection_details("myhost")
+        assert identity_files == [
+            os.path.expanduser("~/keys/mykey"),
+            os.path.expanduser("~/keys/backup"),
+        ]
+        for path in identity_files:
+            assert "~" not in path
+
+
+# ===================================================================
+# 4. PersistentTunnel.keep_alive_check
+# ===================================================================
+
+class TestKeepAliveCheck:
+    def test_success_uses_transport_not_remote_command(self):
+        tunnel = _make_tunnel()
+        conn = MagicMock()
+        conn.transport.is_active.return_value = True
+        assert tunnel.keep_alive_check(conn) is True
+        # Liveness is an SSH_MSG_IGNORE on the transport ...
+        conn.transport.send_ignore.assert_called_once()
+        # ... and must NOT run a remote command (that opens a PAM session on
+        # the remote and floods its auth log — the bug this fix addresses).
+        conn.run.assert_not_called()
+
+    def test_inactive_transport_returns_false(self):
+        tunnel = _make_tunnel()
+        conn = MagicMock()
+        conn.transport.is_active.return_value = False
+        assert tunnel.keep_alive_check(conn) is False
+        conn.transport.send_ignore.assert_not_called()
+
+    def test_no_transport_returns_false(self):
+        tunnel = _make_tunnel()
+        conn = MagicMock()
+        conn.transport = None
+        assert tunnel.keep_alive_check(conn) is False
+
+    def test_exception_returns_false(self):
+        tunnel = _make_tunnel()
+        conn = MagicMock()
+        conn.transport.is_active.return_value = True
+        conn.transport.send_ignore.side_effect = Exception("broken pipe")
+        assert tunnel.keep_alive_check(conn) is False
+
+
+# ===================================================================
+# 5. ReverseTunnelStrategy.check_health
+# ===================================================================
+
+class TestReverseStrategyCheckHealth:
+    def test_healthy_opens_direct_tcpip_to_remote_port(self):
+        strategy = ReverseTunnelStrategy(local_port=22, remote_port=12345)
+        conn = MagicMock()
+        conn.transport.is_active.return_value = True
+        chan = MagicMock()
+        conn.transport.open_channel.return_value = chan
+
+        assert strategy.check_health(conn) is True
+        # End-to-end probe of the actual reverse port, via a forward channel.
+        conn.transport.open_channel.assert_called_once_with(
+            "direct-tcpip", ("127.0.0.1", 12345), ("127.0.0.1", 0), timeout=2)
+        chan.close.assert_called_once()
+        # No remote command — the old `nc -zv` probe opened a PAM session on
+        # the remote on every check and flooded its auth log.
+        conn.run.assert_not_called()
+
+    def test_live_drop_open_channel_fails_returns_false(self):
+        # Reverse listener dead (connection up, forward silently broken):
+        # sshd refuses the direct-tcpip connect -> paramiko raises.
+        strategy = ReverseTunnelStrategy(local_port=22, remote_port=12345)
+        conn = MagicMock()
+        conn.transport.is_active.return_value = True
+        conn.transport.open_channel.side_effect = Exception("ChannelException: refused")
+        assert strategy.check_health(conn) is False
+
+    def test_dead_transport_skips_probe(self):
+        strategy = ReverseTunnelStrategy(local_port=22, remote_port=12345)
+        conn = MagicMock()
+        conn.transport.is_active.return_value = False
+        assert strategy.check_health(conn) is False
+        conn.transport.open_channel.assert_not_called()
+
+    def test_no_transport_returns_false(self):
+        strategy = ReverseTunnelStrategy(local_port=22, remote_port=12345)
+        conn = MagicMock()
+        conn.transport = None
+        assert strategy.check_health(conn) is False
+
+    def test_needs_remote_cleanup(self):
+        assert ReverseTunnelStrategy(22, 12345).needs_remote_cleanup() is True
+
+
+# ===================================================================
+# 5b. ForwardTunnelStrategy.check_health
+# ===================================================================
+
+class TestForwardStrategyCheckHealth:
+    def test_success(self):
+        strategy = ForwardTunnelStrategy(local_port=8080, remote_port=80)
+        mock_sock = MagicMock()
+        mock_sock.__enter__ = MagicMock(return_value=mock_sock)
+        mock_sock.__exit__ = MagicMock(return_value=False)
+        with patch("autossh.socket.create_connection",
+                   return_value=mock_sock) as mock_create:
+            assert strategy.check_health(MagicMock()) is True
+            mock_create.assert_called_once_with(("127.0.0.1", 8080), timeout=2)
+
+    def test_connection_refused(self):
+        strategy = ForwardTunnelStrategy(local_port=8080, remote_port=80)
+        with patch("autossh.socket.create_connection",
+                   side_effect=ConnectionRefusedError("refused")):
+            assert strategy.check_health(MagicMock()) is False
+
+    def test_timeout(self):
+        strategy = ForwardTunnelStrategy(local_port=8080, remote_port=80)
+        with patch("autossh.socket.create_connection",
+                   side_effect=TimeoutError("timed out")):
+            assert strategy.check_health(MagicMock()) is False
+
+    def test_does_not_need_remote_cleanup(self):
+        assert ForwardTunnelStrategy(8080, 80).needs_remote_cleanup() is False
+
+
+class TestForwardStrategyPreflightBind:
+    def test_open_raises_when_port_is_taken(self):
+        # Hold a port ourselves so the preflight bind fails.
+        import socket as _socket
+        holder = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        holder.bind(("127.0.0.1", 0))
+        held_port = holder.getsockname()[1]
+        try:
+            strategy = ForwardTunnelStrategy(local_port=held_port, remote_port=80)
+            with pytest.raises(RuntimeError, match="cannot bind local port"):
+                strategy.open(MagicMock())
+        finally:
+            holder.close()
+
+    def test_open_calls_forward_local_when_port_is_free(self):
+        # Find an actually-free port, then immediately use it.
+        import socket as _socket
+        probe = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+        probe.close()
+
+        strategy = ForwardTunnelStrategy(local_port=free_port, remote_port=80)
+        conn = MagicMock()
+        strategy.open(conn)
+        conn.forward_local.assert_called_once_with(
+            local_port=free_port, remote_host="localhost", remote_port=80)
+
+
+# ===================================================================
+# 5c. make_strategy
+# ===================================================================
+
+class TestMakeStrategy:
+    def test_reverse(self):
+        s = make_strategy("reverse", 22, 12345)
+        assert isinstance(s, ReverseTunnelStrategy)
+        assert s.local_port == 22 and s.remote_port == 12345
+
+    def test_forward(self):
+        s = make_strategy("forward", 8080, 80)
+        assert isinstance(s, ForwardTunnelStrategy)
+        assert s.local_port == 8080 and s.remote_port == 80
+
+    def test_unknown_raises(self):
+        with pytest.raises(ValueError):
+            make_strategy("sideways", 1, 2)
+
+
+# ===================================================================
+# 6. PersistentTunnel.main_loop
+# ===================================================================
+
+class TestMainLoop:
+    @patch("autossh.time.sleep")
+    def test_keep_alives_succeed_and_tunnel_checks_pass(self, mock_sleep):
+        tunnel = _make_tunnel(keep_alive_count=3)
+        conn = MagicMock()
+
+        call_count = 0
+
+        def fake_keep_alive(c):
+            nonlocal call_count
+            call_count += 1
+            if call_count > 6:
+                raise KeyboardInterrupt
+            return True
+
+        tunnel.keep_alive_check = fake_keep_alive
+        tunnel.strategy.check_health = MagicMock(return_value=True)
+
+        with pytest.raises(KeyboardInterrupt):
+            tunnel.main_loop(conn)
+
+        # tunnel-check called on iterations 3 and 6
+        assert tunnel.strategy.check_health.call_count == 2
+
+    @patch("autossh.time.sleep")
+    def test_consecutive_failures_raise_ssh_connection_failed(self, mock_sleep):
+        tunnel = _make_tunnel(keep_alive_count=3)
+        conn = MagicMock()
+        tunnel.keep_alive_check = MagicMock(return_value=False)
+
+        with pytest.raises(SshConnectionFailed, match="3 consecutive"):
+            tunnel.main_loop(conn)
+
+        assert tunnel.keep_alive_check.call_count == 3
+
+    @patch("autossh.time.sleep")
+    def test_failure_then_success_resets_counter(self, mock_sleep):
+        tunnel = _make_tunnel(keep_alive_count=3)
+        conn = MagicMock()
+
+        # Fail twice, succeed once, then fail 3 times → raises
+        results = [False, False, True, False, False, False]
+        tunnel.keep_alive_check = MagicMock(side_effect=results)
+        tunnel.strategy.check_health = MagicMock(return_value=True)
+
+        with pytest.raises(SshConnectionFailed):
+            tunnel.main_loop(conn)
+
+        assert tunnel.keep_alive_check.call_count == 6
+
+    @patch("autossh.time.sleep")
+    def test_tunnel_check_failure_raises_tunnel_check_failed(self, mock_sleep):
+        tunnel = _make_tunnel(keep_alive_count=5)
+        conn = MagicMock()
+        tunnel.keep_alive_check = MagicMock(return_value=True)
+        tunnel.strategy.check_health = MagicMock(return_value=False)
+
+        with pytest.raises(TunnelCheckFailed):
+            tunnel.main_loop(conn)
+
+        # tunnel check called once on iteration 3
+        assert tunnel.keep_alive_check.call_count == 3
+        assert tunnel.strategy.check_health.call_count == 1
+
+
+# ===================================================================
+# 7. PersistentTunnel.create_tunnel
+# ===================================================================
+
+class TestCreateTunnel:
+    @patch("autossh.time.sleep")
+    @patch("autossh.get_connection_details",
+           return_value=("10.0.0.1", "alice", ["/home/alice/.ssh/id_rsa"]))
+    def test_successful_connection(self, mock_details, mock_sleep):
+        tunnel = _make_tunnel()
+
+        mock_conn = MagicMock()
+        mock_conn.__enter__ = MagicMock(return_value=mock_conn)
+        mock_conn.__exit__ = MagicMock(return_value=False)
+        mock_conn.forward_remote = MagicMock()
+        mock_conn.forward_remote.return_value.__enter__ = MagicMock()
+        mock_conn.forward_remote.return_value.__exit__ = MagicMock(return_value=False)
+
+        tunnel.main_loop = MagicMock(side_effect=KeyboardInterrupt)
+
+        with patch("autossh.Connection", return_value=mock_conn):
+            with pytest.raises(KeyboardInterrupt):
+                tunnel.create_tunnel()
+
+        mock_conn.open.assert_called_once()
+        mock_conn.transport.set_keepalive.assert_called_once_with(10)
+
+    @patch("autossh.time.sleep")
+    @patch("autossh.get_connection_details",
+           return_value=("10.0.0.1", "alice", ["/home/alice/.ssh/id_rsa"]))
+    def test_tunnel_check_failed_recreates_tunnel(self, mock_details, mock_sleep):
+        tunnel = _make_tunnel()
+
+        mock_conn = MagicMock()
+        mock_conn.__enter__ = MagicMock(return_value=mock_conn)
+        mock_conn.__exit__ = MagicMock(return_value=False)
+        mock_fwd = MagicMock()
+        mock_fwd.__enter__ = MagicMock()
+        mock_fwd.__exit__ = MagicMock(return_value=False)
+        mock_conn.forward_remote.return_value = mock_fwd
+
+        tunnel.main_loop = MagicMock(
+            side_effect=[TunnelCheckFailed, KeyboardInterrupt])
+
+        with patch("autossh.Connection", return_value=mock_conn):
+            with pytest.raises(KeyboardInterrupt):
+                tunnel.create_tunnel()
+
+        assert tunnel.main_loop.call_count == 2
+        # forward_remote called twice (inner loop recreates tunnel)
+        assert mock_conn.forward_remote.call_count == 2
+
+    @patch("autossh.time.sleep")
+    @patch("autossh.get_connection_details",
+           return_value=("10.0.0.1", "alice", ["/home/alice/.ssh/id_rsa"]))
+    def test_ssh_connection_failed_reconnects(self, mock_details, mock_sleep):
+        tunnel = _make_tunnel()
+
+        mock_conn = MagicMock()
+        mock_conn.__enter__ = MagicMock(return_value=mock_conn)
+        mock_conn.__exit__ = MagicMock(return_value=False)
+        mock_fwd = MagicMock()
+        mock_fwd.__enter__ = MagicMock()
+        mock_fwd.__exit__ = MagicMock(return_value=False)
+        mock_conn.forward_remote.return_value = mock_fwd
+
+        tunnel.main_loop = MagicMock(
+            side_effect=[SshConnectionFailed, KeyboardInterrupt])
+
+        with patch("autossh.Connection", return_value=mock_conn):
+            with pytest.raises(KeyboardInterrupt):
+                tunnel.create_tunnel()
+
+        assert mock_conn.open.call_count == 2
+
+    @patch("autossh.time.sleep")
+    @patch("autossh.get_connection_details",
+           return_value=("10.0.0.1", "alice", ["/home/alice/.ssh/id_rsa"]))
+    def test_generic_exception_reconnects_with_backoff(self, mock_details, mock_sleep):
+        tunnel = _make_tunnel()
+
+        call_count = 0
+        mock_conn = MagicMock()
+        mock_conn.__enter__ = MagicMock(return_value=mock_conn)
+        mock_conn.__exit__ = MagicMock(return_value=False)
+
+        def open_side_effect():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise RuntimeError("network down")
+            elif call_count == 2:
+                raise RuntimeError("still down")
+            else:
+                raise KeyboardInterrupt
+
+        mock_conn.open.side_effect = open_side_effect
+
+        with patch("autossh.Connection", return_value=mock_conn):
+            with pytest.raises(KeyboardInterrupt):
+                tunnel.create_tunnel()
+
+        sleep_calls = [c[0][0] for c in mock_sleep.call_args_list]
+        assert sleep_calls == [1, 2]
+
+    @patch("autossh.time.sleep")
+    @patch("autossh.get_connection_details",
+           return_value=("10.0.0.1", "alice", ["/home/alice/.ssh/id_rsa"]))
+    def test_cli_user_overrides_config_user(self, mock_details, mock_sleep):
+        tunnel = _make_tunnel(remote_user="cliuser")
+
+        mock_conn = MagicMock()
+        mock_conn.__enter__ = MagicMock(return_value=mock_conn)
+        mock_conn.__exit__ = MagicMock(return_value=False)
+        mock_conn.open.side_effect = KeyboardInterrupt
+
+        with patch("autossh.Connection", return_value=mock_conn) as MockConn:
+            with pytest.raises(KeyboardInterrupt):
+                tunnel.create_tunnel()
+
+        MockConn.assert_called_once_with(
+            host="10.0.0.1",
+            user="cliuser",
+            gateway=None,
+            connect_kwargs={"key_filename": ["/home/alice/.ssh/id_rsa"],
+                            "timeout": autossh.CONNECT_TIMEOUT})
+
+
+# ===================================================================
+# 7a. connect_kwargs_for: no IdentityFile must not break Connection()
+# ===================================================================
+
+class TestConnectKwargs:
+    """A host with no IdentityFile in the SSH config (e.g. ``-H 1.2.3.4``)
+    resolves to identity_files=None. Fabric merges key_filename with
+    list.extend(), so passing None raised TypeError inside Connection() and the
+    tunnel retried forever without connecting."""
+
+    def test_none_omits_key_filename(self):
+        assert autossh.connect_kwargs_for(None) == {"timeout": autossh.CONNECT_TIMEOUT}
+
+    def test_empty_list_omits_key_filename(self):
+        assert autossh.connect_kwargs_for([]) == {"timeout": autossh.CONNECT_TIMEOUT}
+
+    def test_keys_are_passed(self):
+        assert autossh.connect_kwargs_for(["/k"]) == {
+            "key_filename": ["/k"], "timeout": autossh.CONNECT_TIMEOUT}
+
+    @patch("autossh.get_connection_details", return_value=("10.0.0.1", None, None))
+    def test_session_without_identityfile_builds_real_connection(self, mock_details):
+        # Real fabric Connection (not mocked): this is where the TypeError was.
+        conn = _make_tunnel(remote_user=None)._open_ssh_connection()
+        assert isinstance(conn, autossh.Connection)
+        assert conn.connect_kwargs["timeout"] == autossh.CONNECT_TIMEOUT
+
+
+# ===================================================================
+# 7b. PersistentTunnel backoff gate (anti fast-flap)
+# ===================================================================
+
+class TestBackoffGate:
+    """Backoff resets only after a session outlives gate_time."""
+
+    def _mock_conn(self):
+        mock_conn = MagicMock()
+        mock_conn.__enter__ = MagicMock(return_value=mock_conn)
+        mock_conn.__exit__ = MagicMock(return_value=False)
+        fwd = MagicMock()
+        fwd.__enter__ = MagicMock()
+        fwd.__exit__ = MagicMock(return_value=False)
+        mock_conn.forward_remote.return_value = fwd
+        return mock_conn
+
+    @patch("autossh.time.sleep")
+    @patch("autossh.get_connection_details",
+           return_value=("10.0.0.1", "alice", ["/key"]))
+    def test_long_session_resets_backoff(self, mock_details, mock_sleep):
+        tunnel = _make_tunnel(gate_time=30)
+        backoff = BackoffPolicy()
+        backoff.current = 8  # had grown from prior failures
+        tunnel.main_loop = MagicMock(side_effect=SshConnectionFailed)
+
+        # monotonic calls: session start=0, _serve_tunnel t0, finally end=100
+        # → uptime 100 >= gate 30 → reset
+        with patch("autossh.time.monotonic", side_effect=[0.0, 0.0, 100.0]), \
+             patch("autossh.Connection", return_value=self._mock_conn()):
+            with pytest.raises(SshConnectionFailed):
+                tunnel._run_one_ssh_session(backoff)
+
+        assert backoff.current == 1
+
+    @patch("autossh.time.sleep")
+    @patch("autossh.get_connection_details",
+           return_value=("10.0.0.1", "alice", ["/key"]))
+    def test_fast_death_does_not_reset_backoff(self, mock_details, mock_sleep):
+        tunnel = _make_tunnel(gate_time=30)
+        backoff = BackoffPolicy()
+        backoff.current = 8
+        tunnel.main_loop = MagicMock(side_effect=SshConnectionFailed)
+
+        # monotonic calls: session start=0, _serve_tunnel t0, finally end=5
+        # → uptime 5 < gate 30 → NOT reset
+        with patch("autossh.time.monotonic", side_effect=[0.0, 0.0, 5.0]), \
+             patch("autossh.Connection", return_value=self._mock_conn()):
+            with pytest.raises(SshConnectionFailed):
+                tunnel._run_one_ssh_session(backoff)
+
+        assert backoff.current == 8
+
+    def test_gate_time_default_is_30(self):
+        assert _make_tunnel().gate_time == 30
+
+
+# ===================================================================
+# 7c. _serve_tunnel escalation (permanently-dead forward -> full reconnect)
+# ===================================================================
+
+class TestServeTunnelEscalation:
+    def _mock_conn(self):
+        conn = MagicMock()
+        fwd = MagicMock()
+        fwd.__enter__ = MagicMock()
+        fwd.__exit__ = MagicMock(return_value=False)
+        conn.forward_remote.return_value = fwd
+        return conn
+
+    @patch("autossh.time.sleep")
+    def test_escalates_after_consecutive_failures(self, mock_sleep):
+        # A forward that fails its check on every recreate must not spin
+        # forever; after tunnel_check_retries it escalates to a full reconnect.
+        tunnel = _make_tunnel(tunnel_check_retries=3)
+        tunnel.main_loop = MagicMock(side_effect=TunnelCheckFailed)
+        with pytest.raises(SshConnectionFailed, match="tunnel-check"):
+            tunnel._serve_tunnel(self._mock_conn())
+        assert tunnel.main_loop.call_count == 3
+
+    @patch("autossh.time.sleep")
+    def test_single_failure_recreates_without_escalating(self, mock_sleep):
+        tunnel = _make_tunnel(tunnel_check_retries=3)
+        tunnel.main_loop = MagicMock(side_effect=[TunnelCheckFailed, KeyboardInterrupt])
+        with pytest.raises(KeyboardInterrupt):
+            tunnel._serve_tunnel(self._mock_conn())
+        assert tunnel.main_loop.call_count == 2
+
+
+# ===================================================================
+# 7d. Reverse mode frees the remote port at the start of EVERY session
+# ===================================================================
+
+class TestFreeRemotePortEachSession:
+    """After a silent drop the remote sshd keeps the dead session's listener
+    (until ~2 h with ClientAliveInterval 0), so cleaning only at process start
+    left every reconnect unable to bind the port. Each SSH session now frees it
+    on its own, already-open connection, before requesting the forward. Every
+    Connection() gets its own mock, so a second login, or a cleanup before
+    open(), shows up in the events."""
+
+    def _run(self, tunnel, main_loop_effects, free_effect=None):
+        events, conns = [], []
+
+        def new_conn(*args, **kwargs):
+            conn = MagicMock(name=f"conn{len(conns) + 1}")
+            conn.__enter__ = MagicMock(return_value=conn)
+            conn.__exit__ = MagicMock(return_value=False)
+            conn.open.side_effect = lambda: events.append(("open", conn))
+            fwd = MagicMock()
+            fwd.__enter__ = MagicMock()
+            fwd.__exit__ = MagicMock(return_value=False)
+
+            def forward_remote(**kw):
+                events.append(("forward", conn))
+                return fwd
+            conn.forward_remote.side_effect = forward_remote
+            conns.append(conn)
+            return conn
+
+        def fake_free(self_, c):
+            events.append(("free", c, self_.remote_port, self_.stale_after))
+            if free_effect:
+                raise free_effect
+
+        tunnel.main_loop = MagicMock(side_effect=main_loop_effects)
+        with patch.object(RemoteCleanup, "free_port", autospec=True,
+                          side_effect=fake_free), \
+             patch("autossh.Connection", side_effect=new_conn), \
+             patch("autossh.get_connection_details",
+                   return_value=("10.0.0.1", "alice", ["/key"])), \
+             patch("autossh.time.sleep"):
+            with pytest.raises(KeyboardInterrupt):
+                tunnel.create_tunnel()
+        return events, conns
+
+    def test_frees_port_on_session_connection_after_open_before_forward(self):
+        events, conns = self._run(_make_tunnel(), KeyboardInterrupt)
+        c1, = conns   # exactly one login: the cleanup used the session's own
+        # stale_after = STALE_AFTER_KEEPALIVES (3) x keep_alive_interval (10)
+        assert events == [("open", c1), ("free", c1, 12345, 30), ("forward", c1)]
+
+    def test_frees_port_again_on_every_reconnect(self):
+        # stale_after follows the keep-alive interval: 3 x 7 s = 21 s
+        events, conns = self._run(_make_tunnel(keep_alive_interval=7),
+                                  [SshConnectionFailed, KeyboardInterrupt])
+        c1, c2 = conns
+        assert events == [("open", c1), ("free", c1, 12345, 21), ("forward", c1),
+                          ("open", c2), ("free", c2, 12345, 21), ("forward", c2)]
+
+    def test_not_on_recreate_inside_live_session(self):
+        # Layer 1 recreates the forward on the SAME connection: the port's
+        # holder may be this session itself, so it must not be touched.
+        events, conns = self._run(_make_tunnel(),
+                                  [TunnelCheckFailed, KeyboardInterrupt])
+        c1, = conns
+        assert events == [("open", c1), ("free", c1, 12345, 30),
+                          ("forward", c1), ("forward", c1)]
+
+    def test_cleanup_failure_is_not_fatal(self):
+        events, conns = self._run(
+            _make_tunnel(), KeyboardInterrupt,
+            free_effect=RuntimeError("sudo: a password is required"))
+        c1, = conns
+        assert events == [("open", c1), ("free", c1, 12345, 30), ("forward", c1)]
+
+    def test_lost_connection_during_cleanup_ends_the_session(self):
+        # A lost link during the cleanup must not be shrugged off: the forward
+        # would then run on a closed transport (fabric re-logs in silently).
+        calls = []
+
+        def free(self_, c):
+            calls.append(c)
+            if len(calls) == 1:
+                raise SshConnectionFailed("`sudo -n ss -tlnp` did not finish within 20s")
+        tunnel = _make_tunnel()
+        tunnel.main_loop = MagicMock(side_effect=KeyboardInterrupt)
+        conns = []
+
+        def new_conn(*args, **kwargs):
+            conn = MagicMock()
+            conn.__enter__ = MagicMock(return_value=conn)
+            conn.__exit__ = MagicMock(return_value=False)
+            conns.append(conn)
+            return conn
+        with patch.object(RemoteCleanup, "free_port", autospec=True, side_effect=free), \
+             patch("autossh.Connection", side_effect=new_conn), \
+             patch("autossh.get_connection_details",
+                   return_value=("10.0.0.1", "alice", ["/key"])), \
+             patch("autossh.time.sleep"):
+            with pytest.raises(KeyboardInterrupt):
+                tunnel.create_tunnel()
+        c1, c2 = conns
+        c1.forward_remote.assert_not_called()
+        c2.forward_remote.assert_called_once()
+
+    def test_hung_cleanup_command_is_bounded(self):
+        # Opening the channel / starting the command has no time limit of its
+        # own (invoke's timeout starts after); the watchdog must cut it.
+        closed = threading.Event()
+        conn = MagicMock()
+        conn.is_connected = True
+
+        def close():
+            conn.is_connected = False
+            closed.set()
+        conn.transport.close.side_effect = close
+
+        def hang(cmd, **kwargs):
+            assert closed.wait(5), "the watchdog never closed the transport"
+            raise SSHException("Channel closed.")
+        conn.run.side_effect = hang
+        with patch("autossh.REMOTE_COMMAND_TIMEOUT", 0.02), patch("autossh.REPLY_TIMEOUT", 0.03):
+            with pytest.raises(SshConnectionFailed, match="did not finish"):
+                _cleanup().port_holders(conn)
+            with pytest.raises(SshConnectionFailed, match="gone"):
+                _cleanup().port_holders(conn)     # never on a closed transport
+        conn.run.assert_called_once()
+
+    def test_forward_mode_does_not_clean(self):
+        tunnel = _make_tunnel(mode="forward", local_port=8080, remote_port=80)
+        conn = MagicMock()
+        with patch.object(RemoteCleanup, "free_port") as free:
+            tunnel._free_remote_port(conn)
+        free.assert_not_called()
+        conn.run.assert_not_called()
+
+
+# ===================================================================
+# 7e. TransportWatchdog / GuardedForward: no wait on the remote is unbounded
+# ===================================================================
+
+class TestGuardedForward:
+    """paramiko's cancel_port_forward waits for the remote's reply with no
+    time limit; on a silently dead link none comes. The teardown is simulated
+    by the forward's __exit__, which returns only once the transport closes."""
+
+    def _conn(self, exit_effect, enter_effect=None):
+        conn = MagicMock()
+        conn.is_connected = True
+        fwd = MagicMock()
+        fwd.__enter__ = MagicMock(side_effect=enter_effect)
+        fwd.__exit__ = MagicMock(side_effect=exit_effect, return_value=False)
+        conn.forward_remote.return_value = fwd
+        return conn
+
+    def _hanging_conn(self):
+        closed = threading.Event()
+
+        def hang_until_closed(*exc_info):
+            assert closed.wait(5), "the watchdog never closed the transport"
+            return False
+        conn = self._conn(hang_until_closed)
+        conn.transport.close.side_effect = closed.set
+        return conn
+
+    @staticmethod
+    def _close_marks_disconnected(conn, closed):
+        def close():
+            conn.is_connected = False
+            closed.set()
+        conn.transport.close.side_effect = close
+
+    def test_hung_teardown_closes_transport_and_reconnects(self):
+        conn = self._hanging_conn()
+        tunnel = _make_tunnel()
+        tunnel.main_loop = MagicMock(side_effect=TunnelCheckFailed)
+        with patch("autossh.REPLY_TIMEOUT", 0.05), patch("autossh.time.sleep"):
+            with pytest.raises(SshConnectionFailed, match="teardown"):
+                tunnel._serve_tunnel(conn)
+        conn.transport.close.assert_called_once()
+        assert tunnel.main_loop.call_count == 1   # no recreate on a dead link
+
+    def test_prompt_teardown_leaves_transport_alone(self):
+        conn = self._conn(lambda *exc_info: False)
+        tunnel = _make_tunnel(tunnel_check_retries=3)
+        tunnel.main_loop = MagicMock(side_effect=[TunnelCheckFailed, KeyboardInterrupt])
+        with patch("autossh.REPLY_TIMEOUT", 0.05), patch("autossh.time.sleep"):
+            with pytest.raises(KeyboardInterrupt):
+                tunnel._serve_tunnel(conn)
+        time.sleep(0.2)   # well past the timeout: a timer left armed would fire
+        conn.transport.close.assert_not_called()
+        assert tunnel.main_loop.call_count == 2   # recreated, as before
+
+    def test_signal_during_hung_teardown_still_exits(self):
+        # SIGTERM's handler raises SystemExit inside main_loop; the process
+        # must still get out of a hung teardown.
+        conn = self._hanging_conn()
+        tunnel = _make_tunnel()
+        tunnel.main_loop = MagicMock(side_effect=SystemExit(0))
+        with patch("autossh.REPLY_TIMEOUT", 0.05):
+            with pytest.raises(SystemExit):
+                tunnel._serve_tunnel(conn)
+        conn.transport.close.assert_called_once()
+
+
+    def test_hung_forward_request_is_bounded(self):
+        # request_port_forward waits for a reply with no limit; once the
+        # transport is closed, paramiko reports the request as denied.
+        closed = threading.Event()
+
+        def hang_then_denied(*args):
+            assert closed.wait(5), "the watchdog never closed the transport"
+            raise SSHException("TCP forwarding request denied")
+        conn = self._conn(lambda *exc: False, enter_effect=hang_then_denied)
+        self._close_marks_disconnected(conn, closed)
+        tunnel = _make_tunnel()
+        tunnel.main_loop = MagicMock()
+        with patch("autossh.REPLY_TIMEOUT", 0.05), patch("autossh.time.sleep"):
+            with pytest.raises(SshConnectionFailed, match="the forward request did not finish"):
+                tunnel._serve_tunnel(conn)
+        tunnel.main_loop.assert_not_called()
+        conn.forward_remote.assert_called_once()
+
+    def test_signal_during_pending_forward_request_exits(self):
+        # SIGTERM lands while the request waits; fabric then sends a cancel
+        # that waits too. The watchdog must free it, and the exit go through.
+        closed = threading.Event()
+
+        def hang_then_exit(*args):
+            assert closed.wait(5), "the watchdog never closed the transport"
+            raise SystemExit(0)
+        conn = self._conn(lambda *exc: False, enter_effect=hang_then_exit)
+        self._close_marks_disconnected(conn, closed)
+        with patch("autossh.REPLY_TIMEOUT", 0.05):
+            with pytest.raises(SystemExit):
+                _make_tunnel()._serve_tunnel(conn)
+        conn.transport.close.assert_called_once()
+
+    def test_failed_teardown_never_blocks_an_exit(self):
+        # forward mode: fabric's teardown can raise (ThreadException) once the
+        # transport is closed -- that must not swallow a SIGTERM.
+        conn = self._conn(RuntimeError("tunnel thread died"))
+        tunnel = _make_tunnel()
+        tunnel.main_loop = MagicMock(side_effect=SystemExit(0))
+        with pytest.raises(SystemExit):
+            tunnel._serve_tunnel(conn)
+
+    def test_recreate_refuses_a_closed_transport(self, caplog):
+        # The transport died by itself; the probe failed. Recreating would make
+        # fabric's @opens log in again silently, skipping cleanup + keep-alive.
+        conn = self._conn(None)
+        conn.forward_remote.return_value.__exit__.side_effect = (
+            lambda *exc: setattr(conn, "is_connected", False) or False)
+        tunnel = _make_tunnel()
+        tunnel.main_loop = MagicMock(side_effect=TunnelCheckFailed)
+        with patch("autossh.time.sleep"), caplog.at_level(logging.INFO, logger="autossh"):
+            with pytest.raises(SshConnectionFailed, match="after a failed tunnel check"):
+                tunnel._serve_tunnel(conn)
+        conn.forward_remote.assert_called_once()
+        assert "recreating tunnel" not in caplog.text
+
+    def test_no_forward_on_a_connection_that_is_already_gone(self):
+        conn = self._conn(None)
+        conn.is_connected = False
+        tunnel = _make_tunnel()
+        tunnel.main_loop = MagicMock(side_effect=RuntimeError("must not run"))
+        with pytest.raises(SshConnectionFailed, match="before the forward request"):
+            tunnel._serve_tunnel(conn)
+        conn.forward_remote.assert_not_called()
+
+    def test_refused_on_a_live_connection_is_forward_refused(self):
+        conn = self._conn(None, enter_effect=SSHException("TCP forwarding request denied"))
+        with pytest.raises(ForwardRefused, match="refused to listen on port 12345"):
+            with GuardedForward(conn, _make_tunnel().strategy):
+                pass
+
+    def test_refused_because_the_connection_died_is_a_reconnect(self):
+        # paramiko says "denied" too when the transport dies mid-request.
+        conn = self._conn(None)
+
+        def die(*args):
+            conn.is_connected = False
+            raise SSHException("TCP forwarding request denied")
+        conn.forward_remote.return_value.__enter__.side_effect = die
+        with pytest.raises(SshConnectionFailed, match="died during the forward request"):
+            with GuardedForward(conn, _make_tunnel().strategy):
+                pass
+
+    def test_cancelled_watchdog_never_fires(self):
+        conn = MagicMock()
+        guard = TransportWatchdog(conn, 0.05, "a step")
+        guard.cancel()
+        time.sleep(0.15)
+        assert guard.fired is False
+        conn.transport.close.assert_not_called()
+
+
+# ===================================================================
+# 7e2. reverse_forward: the local service being down must not kill the session
+# ===================================================================
+
+def _refusing_port():
+    """A local port nothing listens on."""
+    s_ = socket.socket()
+    s_.bind(("127.0.0.1", 0))
+    port = s_.getsockname()[1]
+    s_.close()
+    return port
+
+
+class _EchoServer:
+    """A local TCP service: echoes what it gets; counts its connections."""
+
+    def __init__(self):
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self.accepted = 0
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            self.accepted += 1
+            threading.Thread(target=self._echo, args=(c,), daemon=True).start()
+
+    @staticmethod
+    def _echo(c):
+        with c:
+            while (data := c.recv(1024)):
+                c.sendall(data)
+
+    def close(self):
+        self.sock.close()
+
+
+def _wait_for(predicate, timeout=3.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class TestReverseForward:
+    """fabric's forward_remote connected to the local service inside
+    paramiko's transport thread without error handling: with the service
+    down, every forwarded connection killed the SSH transport. The handler
+    is driven here as paramiko would; a socketpair end stands in for the SSH
+    channel (Tunnel only needs fileno/recv/sendall/close)."""
+
+    def _open(self, local_port, **kw):
+        conn = MagicMock()
+        cm = real_reverse_forward(conn, 8000, local_port, local_host="127.0.0.1", **kw)
+        cm.__enter__()
+        handler = conn.transport.request_port_forward.call_args.kwargs["handler"]
+        return conn, cm, handler
+
+    def test_registers_then_cancels_the_forward(self):
+        conn, cm, handler = self._open(_refusing_port())
+        conn.transport.request_port_forward.assert_called_once_with(
+            address="localhost", port=8000, handler=handler)
+        cm.__exit__(None, None, None)
+        conn.transport.cancel_port_forward.assert_called_once_with(address="localhost", port=8000)
+
+    def test_refused_local_connect_closes_only_that_connection(self, caplog):
+        conn, cm, handler = self._open(_refusing_port())
+        channel, client = socket.socketpair()
+        with caplog.at_level(logging.WARNING, logger="autossh"):
+            handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))   # must not raise
+            client.settimeout(3)
+            assert client.recv(10) == b""          # that connection was closed
+        assert "cannot reach the local service" in caplog.text
+        assert "the tunnel stays up" in caplog.text
+        conn.transport.close.assert_not_called()
+        cm.__exit__(None, None, None)
+
+    def test_unreachable_warning_is_rate_limited(self, caplog):
+        conn, cm, handler = self._open(_refusing_port())
+        with caplog.at_level(logging.WARNING, logger="autossh"):
+            for _ in range(3):
+                channel, client = socket.socketpair()
+                handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))
+                client.settimeout(3)
+                assert client.recv(10) == b""
+        warnings = [r for r in caplog.records if "cannot reach" in r.getMessage()]
+        assert len(warnings) == 1
+        cm.__exit__(None, None, None)
+
+    def test_handler_never_blocks_the_transport_thread(self):
+        # A slow local connect must happen off paramiko's transport thread.
+        release = threading.Event()
+
+        class SlowSocket:
+            def settimeout(self, t): pass
+            def connect(self, addr): release.wait(5); raise ConnectionRefusedError
+            def close(self): pass
+        conn, cm, handler = self._open(_refusing_port())
+        with patch("autossh.socket.socket", SlowSocket):
+            t0 = time.monotonic()
+            handler(MagicMock(), ("127.0.0.1", 40000), ("127.0.0.1", 8000))
+            took = time.monotonic() - t0
+        release.set()
+        assert took < 0.5, f"the handler blocked for {took:.1f}s"
+        cm.__exit__(None, None, None)
+
+    def test_connection_is_relayed_to_the_local_service(self):
+        server = _EchoServer()
+        conn, cm, handler = self._open(server.port)
+        channel, client = socket.socketpair()
+        handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))
+        client.settimeout(3)
+        client.sendall(b"ping")
+        assert client.recv(10) == b"ping"
+        cm.__exit__(None, None, None)
+        server.close()
+
+    def test_teardown_stops_all_relays_together(self):
+        # Each idle relay notices its stop flag within 1 s; stopped one by one
+        # (fabric) 8 idle relays take ~4 s, together ~1 s.
+        server = _EchoServer()
+        conn, cm, handler = self._open(server.port)
+        clients = []
+        for _ in range(8):
+            channel, client = socket.socketpair()
+            handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))
+            clients.append(client)
+        assert _wait_for(lambda: server.accepted == 8)
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        cm.__exit__(None, None, None)
+        took = time.monotonic() - t0
+        assert took < 2.5, f"teardown took {took:.1f}s"
+        server.close()
+
+    def test_connection_finishing_after_teardown_is_closed(self):
+        server = _EchoServer()
+        conn, cm, handler = self._open(server.port)
+        cm.__exit__(None, None, None)
+        channel, client = socket.socketpair()
+        handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))
+        client.settimeout(3)
+        assert client.recv(10) == b""
+        server.close()
+
+    def test_reverse_strategy_uses_it_not_fabrics_forward_remote(self):
+        conn = MagicMock()
+        with patch("autossh.reverse_forward") as forward:
+            _make_tunnel().strategy.open(conn)
+        forward.assert_called_once_with(conn, 12345, 22)
+        conn.forward_remote.assert_not_called()
+
+    def test_denied_request_registers_nothing(self):
+        conn = MagicMock()
+        conn.transport.request_port_forward.side_effect = SSHException("TCP forwarding request denied")
+        with pytest.raises(SSHException):
+            with real_reverse_forward(conn, 8000, 1):
+                pass
+        conn.transport.cancel_port_forward.assert_not_called()
+
+
+# ===================================================================
+# 7f. A ProxyJump gateway is closed when its session ends
+# ===================================================================
+
+class TestCloseGateway:
+    def test_each_sessions_gateway_is_closed(self):
+        # fabric's Connection.close() leaves conn.gateway open, and every
+        # session builds a new one: without this, one socket leaks per reconnect.
+        gateways = []
+
+        def new_gateway(host):
+            gw = MagicMock(name=f"gateway{len(gateways) + 1}")
+            gateways.append(gw)
+            return gw
+
+        def new_conn(*args, **kwargs):
+            conn = MagicMock()
+            conn.__enter__ = MagicMock(return_value=conn)
+            conn.__exit__ = MagicMock(return_value=False)
+            conn.gateway = kwargs["gateway"]
+            conn.open.side_effect = RuntimeError("network down")
+            return conn
+
+        with patch("autossh.get_proxy_gateway", side_effect=new_gateway), \
+             patch("autossh.Connection", side_effect=new_conn), \
+             patch("autossh.get_connection_details",
+                   return_value=("10.0.0.1", "alice", ["/key"])), \
+             patch("autossh.time.sleep", side_effect=[None, KeyboardInterrupt]):
+            with pytest.raises(KeyboardInterrupt):
+                _make_tunnel().create_tunnel()
+
+        assert len(gateways) == 2
+        for gw in gateways:
+            gw.close.assert_called_once()
+
+    def test_proxycommand_string_is_left_alone(self):
+        conn = MagicMock()
+        conn.gateway = "ssh -W %h:%p bastion"
+        PersistentTunnel._close_gateway(conn)   # must not raise
+
+    def test_close_error_is_swallowed(self):
+        conn = MagicMock()
+        conn.gateway.close.side_effect = OSError("already closed")
+        PersistentTunnel._close_gateway(conn)   # must not raise
+
+
+# ===================================================================
+# 8. RemoteCleanup: reading the remote's listeners and ssh connections
+# ===================================================================
+
+# Modelled on real `ss` output (iproute2 6.14, Rocky 9 / OpenSSH 9.9, and the
+# older column layout); addresses are documentation ranges. On OpenSSH 9.9 an
+# SSH connection's socket is shared by the root monitor and the user's child
+# (pid 499/500); the forward's listener is held by the child alone.
+SS_LISTEN = (
+    "State  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess\n"
+    'LISTEN 0      128        127.0.0.1:12345      0.0.0.0:*    users:(("sshd-session",pid=500,fd=10))\n'
+    'LISTEN 0      128            [::1]:12345         [::]:*    users:(("sshd-session",pid=500,fd=9))\n'
+)
+SS_LISTEN_MIXED = (
+    "State      Recv-Q Send-Q Local Address:Port    Peer Address:Port\n"
+    'LISTEN     0      128    127.0.0.1:12345       *:*    users:(("sshd-session",pid=500,fd=10),("sshd",pid=700,fd=7))\n'
+    'LISTEN     0      128    [::1]:12345           [::]:*    users:(("nc",pid=800))\n'
+)
+SS_ESTAB = (
+    "State Recv-Q Send-Q Local Address:Port    Peer Address:Port Process\n"
+    # pid 500: SSH connection silent for 95 s -- stale
+    'ESTAB 0      0      192.0.2.10:22   198.51.100.7:57592 users:(("sshd-session",pid=500,fd=4),("sshd-session",pid=499,fd=4))\n'
+    "\t cubic wscale:6,7 rto:277 lastsnd:4000 lastrcv:95000 lastack:4000 pmtu:1500\n"
+    # pid 600: lastrcv omitted = 0 ms -- live
+    'ESTAB 0      0      192.0.2.10:22   198.51.100.8:45657 users:(("sshd-session",pid=600,fd=4),("sshd-session",pid=599,fd=4))\n'
+    "\t cubic wscale:10,7 rto:667 lastsnd:56 lastack:56\n"
+    # guest traffic on the forwarded port: must not make pid 500 look live
+    'ESTAB 0      0      127.0.0.1:12345   127.0.0.1:40000 users:(("sshd-session",pid=500,fd=9))\n'
+    "\t cubic rto:204 lastsnd:10 lastrcv:10 lastack:10\n"
+    # a probe connecting to the forwarded port
+    'ESTAB 0      0      127.0.0.1:41000   127.0.0.1:12345 users:(("sshd-session",pid=500,fd=11))\n'
+    "\t cubic rto:204 lastsnd:10 lastrcv:20 lastack:10\n"
+)
+
+
+def _cleanup(stale_after=30):
+    return RemoteCleanup(remote_port=12345, stale_after=stale_after)
+
+
+def _remote(outputs, fail=()):
+    """A conn whose run() answers by command: outputs maps a command prefix
+    to stdout; prefixes in `fail` return a failed result."""
+    conn = MagicMock()
+
+    def run(cmd, **kwargs):
+        for prefix in fail:
+            if cmd.startswith(prefix):
+                r = _mock_run_result(stderr="sudo: a password is required", return_code=1)
+                r.failed = True
+                return r
+        for prefix, out in outputs.items():
+            if cmd.startswith(prefix):
+                r = _mock_run_result(stdout=out)
+                r.failed = False
+                return r
+        r = _mock_run_result()
+        r.failed = False
+        return r
+    conn.run.side_effect = run
+    return conn
+
+
+def _commands(conn):
+    return [c.args[0] for c in conn.run.call_args_list]
+
+
+class TestPortHolders:
+    def test_listener_on_both_families_counts_once(self):
+        assert _cleanup().port_holders(_remote({"sudo -n ss -tlnp": SS_LISTEN})) == [
+            ("sshd-session", "500")]
+
+    def test_several_holders_and_pid_without_fd(self):
+        # The pid may end the tuple: pid=N) as well as pid=N,fd=M.
+        assert _cleanup().port_holders(_remote({"sudo -n ss -tlnp": SS_LISTEN_MIXED})) == [
+            ("sshd-session", "500"), ("sshd", "700"), ("nc", "800")]
+
+    def test_command_is_bounded_quiet_and_never_prompts(self):
+        conn = _remote({"sudo -n ss -tlnp": SS_LISTEN})
+        _cleanup().port_holders(conn)
+        conn.run.assert_called_once_with(
+            "sudo -n ss -tlnp '( sport = :12345 )'", warn=True, hide=True,
+            in_stream=False, timeout=autossh.REMOTE_COMMAND_TIMEOUT)
+
+    def test_listener_without_a_process_is_reported(self, caplog):
+        # ss -p names no process when it lacks ptrace rights over the holder.
+        unnamed = ("State  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess\n"
+                   "LISTEN 0      128          0.0.0.0:12345      0.0.0.0:*\n")
+        with caplog.at_level(logging.WARNING, logger="autossh"):
+            assert _cleanup().port_holders(_remote({"sudo -n ss -tlnp": unnamed})) == []
+        assert "names no process" in caplog.text
+
+    def test_failure_is_reported_not_guessed(self, caplog):
+        with caplog.at_level(logging.WARNING, logger="autossh"):
+            assert _cleanup().port_holders(_remote({}, fail=("sudo -n ss",))) == []
+        assert "a password is required" in caplog.text
+
+
+class TestIdleMs:
+    def test_uses_the_ssh_connection_not_forwarded_traffic(self):
+        idle = _cleanup().idle_ms(_remote({"sudo -n ss -tnpi": SS_ESTAB}),
+                                  ["500", "600", "700"])
+        # 500: 95 s on its SSH connection (its guest/probe sockets ignored);
+        # 600: lastrcv omitted = 0; 700: no connection at all -> absent.
+        assert idle == {"500": 95000, "600": 0}
+
+    def test_unreadable_returns_none(self):
+        assert _cleanup().idle_ms(_remote({}, fail=("sudo -n ss",)), ["500"]) is None
+
+    def _idle(self, text, pids, port=12345):
+        return RemoteCleanup(remote_port=port, stale_after=30).idle_ms(
+            _remote({"sudo -n ss -tnpi": text}), pids)
+
+    def test_client_port_equal_to_the_forwarded_port_is_still_the_ssh_connection(self):
+        # The client's (or its NAT's) source port happens to be the forwarded
+        # port: that socket is still the SSH connection, not guest traffic.
+        text = ('ESTAB 0 0 192.0.2.10:22 198.51.100.8:12345 users:(("sshd-session",pid=600,fd=4))\n'
+                "\t cubic rto:204 lastsnd:56 lastack:56\n")
+        assert self._idle(text, ["600"]) == {"600": 0}
+
+    def test_probe_over_ipv6_loopback_is_guest_traffic(self):
+        text = ('ESTAB 0 0 [::1]:41000 [::1]:12345 users:(("sshd-session",pid=600,fd=11))\n'
+                "\t cubic rto:204 lastsnd:10 lastack:10\n")
+        assert self._idle(text, ["600"]) == {}
+
+    def test_closing_connection_is_infinitely_idle(self):
+        text = ('CLOSE-WAIT 1 0 192.0.2.10:22 198.51.100.7:57592 users:(("sshd",pid=500,fd=4))\n'
+                "\t cubic rto:204 lastsnd:10 lastrcv:20 lastack:10\n")
+        assert self._idle(text, ["500"]) == {"500": float("inf")}
+
+    def test_most_recent_activity_wins(self):
+        # one session, two connections: one silent 95 s, one active now -> live
+        text = ('ESTAB 0 0 192.0.2.10:22 198.51.100.7:57592 users:(("sshd",pid=670,fd=4))\n'
+                "\t cubic lastsnd:4000 lastrcv:95000 lastack:4000\n"
+                'ESTAB 0 0 192.0.2.10:22 198.51.100.7:57600 users:(("sshd",pid=670,fd=5))\n'
+                "\t cubic lastsnd:5 lastack:5\n")
+        assert self._idle(text, ["670"]) == {"670": 0}
+
+    def test_other_states_are_ignored(self):
+        text = ('SYN-SENT 0 1 192.0.2.10:40000 203.0.113.5:80 users:(("sshd",pid=670,fd=9))\n'
+                "\t cubic rto:1000\n")
+        assert self._idle(text, ["670"]) == {}
+
+
+# ===================================================================
+# 9. RemoteCleanup: deciding what is stale, and killing it
+# ===================================================================
+
+class TestStaleHolders:
+    def test_only_silent_ssh_sessions_are_stale(self, caplog):
+        conn = _remote({"sudo -n ss -tlnp": SS_LISTEN_MIXED + SS_LISTEN.splitlines(True)[1].replace("500", "600"),
+                        "sudo -n ss -tnpi": SS_ESTAB})
+        with caplog.at_level(logging.WARNING, logger="autossh"):
+            stale = _cleanup(stale_after=30).stale_holders(conn)
+        # 500 silent 95 s >= 30 s; 600 is live; 700 has no client connection
+        # (a daemon?); nc is not ssh. Only 500 may be killed.
+        assert stale == ["500"]
+        assert "nc[800], not an ssh session" in caplog.text
+        assert "live ssh session 600" in caplog.text
+        assert "sshd 700 with no client connection" in caplog.text
+
+    def test_threshold_is_respected(self):
+        conn = _remote({"sudo -n ss -tlnp": SS_LISTEN, "sudo -n ss -tnpi": SS_ESTAB})
+        assert _cleanup(stale_after=120).stale_holders(conn) == []   # 95 s < 120 s
+        assert _cleanup(stale_after=95).stale_holders(conn) == ["500"]
+
+    def test_never_kills_blind_when_connections_unreadable(self):
+        conn = _remote({"sudo -n ss -tlnp": SS_LISTEN}, fail=("sudo -n ss -tnpi",))
+        assert _cleanup().stale_holders(conn) == []
+
+    def test_free_port_runs_one_command(self):
+        conn = _remote({"sudo -n ss -tlnp": "State Recv-Q\n"})
+        assert _cleanup().free_port(conn) == 0
+        assert _commands(conn) == ["sudo -n ss -tlnp '( sport = :12345 )'"]
+
+
+class TestKillRemoteProcess:
+    def test_kill_is_deduplicated_sorted_and_bounded(self):
+        conn = _remote({})
+        _cleanup().kill_remote_process(conn, ["12", "5", "12"])
+        conn.run.assert_called_once_with(
+            "kill -9 5 12", warn=True, hide=True, in_stream=False,
+            timeout=autossh.REMOTE_COMMAND_TIMEOUT)
+
+    def test_kill_failure_is_logged(self, caplog):
+        conn = _remote({}, fail=("kill",))
+        with caplog.at_level(logging.WARNING, logger="autossh"):
+            _cleanup().kill_remote_process(conn, ["5"])
+        assert "kill 5 on the remote failed" in caplog.text
+
+
+# ===================================================================
+# 10. RemoteCleanup.free_port
+# ===================================================================
+
+class TestFreePort:
+    @patch("autossh.time.sleep")
+    def test_kills_stale_session_then_stops(self, mock_sleep):
+        cleanup = _cleanup()
+        cleanup.stale_holders = MagicMock(side_effect=[["500"], []])
+        cleanup.kill_remote_process = MagicMock()
+        conn = MagicMock()
+        assert cleanup.free_port(conn) == 1
+        cleanup.kill_remote_process.assert_called_once_with(conn, ["500"])
+
+    @patch("autossh.time.sleep")
+    def test_gives_up_when_a_kill_changes_nothing(self, mock_sleep, caplog):
+        # e.g. another user's session: the kill fails, the same pid stays.
+        cleanup = _cleanup()
+        cleanup.stale_holders = MagicMock(return_value=["500"])
+        cleanup.kill_remote_process = MagicMock()
+        with caplog.at_level(logging.WARNING, logger="autossh"):
+            assert cleanup.free_port(MagicMock()) == 1
+        cleanup.kill_remote_process.assert_called_once()
+        assert "did not free port 12345" in caplog.text
+
+    @patch("autossh.time.sleep")
+    def test_max_iterations_stops(self, mock_sleep):
+        cleanup = _cleanup()
+        cleanup.stale_holders = MagicMock(side_effect=[[str(i)] for i in range(1, 50)])
+        cleanup.kill_remote_process = MagicMock()
+        assert cleanup.free_port(MagicMock()) == RemoteCleanup.MAX_CLEANUP_ITERATIONS
+        assert cleanup.kill_remote_process.call_count == RemoteCleanup.MAX_CLEANUP_ITERATIONS
+
+    @patch("autossh.time.sleep")
+    def test_live_holder_is_never_killed(self, mock_sleep):
+        # Two copies of the tunnel: the other copy's session is live, so this
+        # copy must leave it alone (and be refused) instead of killing it.
+        conn = _remote({"sudo -n ss -tlnp": SS_LISTEN.replace("500", "600"),
+                        "sudo -n ss -tnpi": SS_ESTAB})
+        assert _cleanup().free_port(conn) == 0
+        assert not [c for c in _commands(conn) if c.startswith("kill")]
+
+    @patch("autossh.time.sleep")
+    def test_non_ssh_holder_is_never_killed(self, mock_sleep):
+        conn = _remote({"sudo -n ss -tlnp": 'LISTEN 0 128 127.0.0.1:12345 *:* users:(("nc",pid=800))\n'})
+        assert _cleanup().free_port(conn) == 0
+        assert not [c for c in _commands(conn) if c.startswith("kill")]
+
+    @patch("autossh.time.sleep")
+    def test_stale_session_is_killed_end_to_end(self, mock_sleep):
+        listen = iter([SS_LISTEN, "State Recv-Q\n"])   # held, then free
+        conn = _remote({"sudo -n ss -tnpi": SS_ESTAB})
+        base = conn.run.side_effect
+
+        def run(cmd, **kwargs):
+            if cmd.startswith("sudo -n ss -tlnp"):
+                r = _mock_run_result(stdout=next(listen))
+                r.failed = False
+                return r
+            return base(cmd, **kwargs)
+        conn.run.side_effect = run
+        assert _cleanup().free_port(conn) == 1
+        assert "kill -9 500" in _commands(conn)
+
+
+# ===================================================================
+# 10b. One copy per tunnel per host
+# ===================================================================
+
+class TestInstanceLock:
+    def test_second_copy_is_refused(self, tmp_path):
+        first = autossh.acquire_instance_lock("reverse", "relay", 8000, 8000, lock_dir=str(tmp_path))
+        assert first is not None
+        try:
+            with pytest.raises(SystemExit, match=f"already running \\(pid {os.getpid()}"):
+                autossh.acquire_instance_lock("reverse", "relay", 8000, 8000, lock_dir=str(tmp_path))
+        finally:
+            first.close()
+
+    def test_lock_is_released_with_its_holder(self, tmp_path):
+        autossh.acquire_instance_lock("reverse", "relay", 8000, 8000, lock_dir=str(tmp_path)).close()
+        again = autossh.acquire_instance_lock("reverse", "relay", 8000, 8000, lock_dir=str(tmp_path))
+        assert again is not None
+        again.close()
+
+    def test_different_tunnels_do_not_conflict(self, tmp_path):
+        a = autossh.acquire_instance_lock("reverse", "relay", 8000, 8000, lock_dir=str(tmp_path))
+        b = autossh.acquire_instance_lock("reverse", "relay", 8001, 8001, lock_dir=str(tmp_path))
+        assert a is not None and b is not None
+        a.close()
+        b.close()
+
+    def test_other_hosts_on_a_shared_home_do_not_conflict(self, tmp_path):
+        # An NFS home is shared by many hosts: the lock is per host.
+        with patch("autossh.socket.gethostname", return_value="node-a"):
+            a = autossh.acquire_instance_lock("reverse", "relay", 8000, 8000, lock_dir=str(tmp_path))
+        with patch("autossh.socket.gethostname", return_value="node-b"):
+            b = autossh.acquire_instance_lock("reverse", "relay", 8000, 8000, lock_dir=str(tmp_path))
+        assert a is not None and b is not None
+        a.close()
+        b.close()
+
+    def test_no_lock_support_runs_unguarded(self, tmp_path):
+        with patch("autossh.fcntl.flock", side_effect=OSError(37, "No locks available")):
+            assert autossh.acquire_instance_lock("reverse", "relay", 8000, 8000,
+                                                 lock_dir=str(tmp_path)) is None
+
+    def test_unusable_lock_dir_runs_unguarded(self, tmp_path):
+        blocker = tmp_path / "not-a-dir"
+        blocker.write_text("")
+        assert autossh.acquire_instance_lock("reverse", "relay", 8000, 8000,
+                                             lock_dir=str(blocker)) is None
+
+
+class TestMainTakesTheLock:
+    def test_main_refuses_a_second_copy_before_connecting(self, tmp_path):
+        argv = ["autossh.py", "-H", "relay", "-l", "8000", "-r", "8000"]
+        with patch("autossh.LOCK_DIR", str(tmp_path)), \
+             patch("autossh.setup_logging"), \
+             patch("autossh.install_signal_handlers"), \
+             patch.object(sys, "argv", argv), \
+             patch.object(PersistentTunnel, "create_tunnel") as create:
+            held = autossh.acquire_instance_lock("reverse", "relay", 8000, 8000)
+            try:
+                with pytest.raises(SystemExit, match="already running"):
+                    autossh.main()
+            finally:
+                held.close()
+            create.assert_not_called()
+            autossh.main()            # the lock is free again: it runs
+            create.assert_called_once()
+
+
+class TestForwardRefusedIsAStandby:
+    """A live session elsewhere holds the remote port: the forward is refused
+    and this copy retries as a standby -- a warning, not a traceback."""
+
+    def test_refusal_logs_one_warning_line(self, caplog):
+        tunnel = _make_tunnel()
+        with patch.object(tunnel, "_run_one_ssh_session",
+                          side_effect=[ForwardRefused("the remote refused to listen on port 1"),
+                                       KeyboardInterrupt]), \
+             patch("autossh.time.sleep"), \
+             caplog.at_level(logging.INFO, logger="autossh"):
+            with pytest.raises(KeyboardInterrupt):
+                tunnel.create_tunnel()
+        assert "refused to listen on port 1; retrying" in caplog.text
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+    def test_other_ssh_errors_stay_errors(self, caplog):
+        from paramiko.ssh_exception import SSHException
+        tunnel = _make_tunnel()
+        with patch.object(tunnel, "_run_one_ssh_session",
+                          side_effect=[SSHException("Error reading SSH protocol banner"),
+                                       KeyboardInterrupt]), \
+             patch("autossh.time.sleep"), \
+             caplog.at_level(logging.INFO, logger="autossh"):
+            with pytest.raises(KeyboardInterrupt):
+                tunnel.create_tunnel()
+        assert [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+# ===================================================================
+# 11. _handle_signal + install_signal_handlers
+# ===================================================================
+
+class TestHandleSignal:
+    def test_raises_system_exit(self):
+        with pytest.raises(SystemExit):
+            _handle_signal(signal.SIGTERM, None)
+
+    def test_not_installed_at_import_time(self):
+        # B1: signal handlers must NOT be installed just by importing autossh.
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            assert signal.getsignal(sig) is not _handle_signal, (
+                f"_handle_signal must not be installed for {sig!r} at import time")
+
+
+# ===================================================================
+# 12. setup_logging
+# ===================================================================
+
+class TestSetupLogging:
+    @patch("autossh.os.makedirs")
+    @patch("autossh.logging.FileHandler")
+    def test_creates_log_dir_and_handlers(self, mock_fh_cls, mock_makedirs):
+        mock_fh = MagicMock()
+        mock_fh_cls.return_value = mock_fh
+
+        setup_logging()
+
+        log_dir = os.path.expanduser("~/.local/log")
+        mock_makedirs.assert_called_once_with(log_dir, exist_ok=True)
+
+        root = logging.getLogger()
+        handler_types = [type(h).__name__ for h in root.handlers]
+        assert "StreamHandler" in handler_types
+
+        root.handlers.clear()
+
+
+# ===================================================================
+# 13. BackoffPolicy
+# ===================================================================
+
+class TestBackoffPolicy:
+    @patch("autossh.time.sleep")
+    def test_progression(self, mock_sleep):
+        bp = BackoffPolicy(initial=1, maximum=60)
+        assert bp.current == 1
+        bp.sleep_and_advance()
+        assert bp.current == 2
+        bp.sleep_and_advance()
+        assert bp.current == 4
+        sleep_calls = [c[0][0] for c in mock_sleep.call_args_list]
+        assert sleep_calls == [1, 2]
+
+    @patch("autossh.time.sleep")
+    def test_caps_at_maximum(self, mock_sleep):
+        bp = BackoffPolicy(initial=10, maximum=15)
+        bp.sleep_and_advance()  # 10 -> 15 (capped)
+        assert bp.current == 15
+        bp.sleep_and_advance()  # 15 -> 15
+        assert bp.current == 15
+
+    @patch("autossh.time.sleep")
+    def test_reset(self, mock_sleep):
+        bp = BackoffPolicy(initial=1, maximum=60)
+        bp.sleep_and_advance()
+        bp.sleep_and_advance()
+        assert bp.current == 4
+        bp.reset()
+        assert bp.current == 1
+
+    def test_reset_if_session_outlived(self):
+        bp = BackoffPolicy(initial=1, maximum=60, gate_time=30)
+        bp.current = 8
+        assert bp.reset_if_session_outlived(100) is True   # >= gate -> reset
+        assert bp.current == 1
+        bp.current = 8
+        assert bp.reset_if_session_outlived(5) is False     # < gate -> kept
+        assert bp.current == 8
+
+
+# ===================================================================
+# 14. HealthMonitor
+# ===================================================================
+
+class TestHealthMonitor:
+    def test_counter_advances_on_each_keepalive(self):
+        m = HealthMonitor()
+        assert m.counter == 0
+        m.note_keepalive(True)
+        m.note_keepalive(False)
+        assert m.counter == 2
+
+    def test_consecutive_failures(self):
+        m = HealthMonitor()
+        m.note_keepalive(False)
+        m.note_keepalive(False)
+        assert m.consecutive_failures == 2
+        m.note_keepalive(True)
+        assert m.consecutive_failures == 0
+        m.note_keepalive(False)
+        assert m.consecutive_failures == 1
+
+    def test_should_check_tunnel_every_3rd(self):
+        m = HealthMonitor()
+        m.note_keepalive(True)
+        assert not m.should_check_tunnel()
+        m.note_keepalive(True)
+        assert not m.should_check_tunnel()
+        m.note_keepalive(True)
+        assert m.should_check_tunnel()
+        m.note_keepalive(True)
+        assert not m.should_check_tunnel()
+
+    def test_custom_tunnel_check_every(self):
+        m = HealthMonitor(tunnel_check_every=2)
+        m.note_keepalive(True)
+        assert not m.should_check_tunnel()
+        m.note_keepalive(True)
+        assert m.should_check_tunnel()
+
+
+# ===================================================================
+# 15. SshConfigResolver (custom paths)
+# ===================================================================
+
+class TestSshConfigResolver:
+    @patch("autossh.os.path.exists", return_value=False)
+    def test_custom_paths_are_expanded(self, _):
+        r = SshConfigResolver(config_path="~/custom/cfg", config_d_path="~/custom/d")
+        assert r.config_path == os.path.expanduser("~/custom/cfg")
+        assert r.config_d_path == os.path.expanduser("~/custom/d")
+
+    @patch("autossh.os.path.exists", return_value=False)
+    def test_lookup_with_no_files_returns_default(self, _):
+        r = SshConfigResolver()
+        result = r.lookup("unknownhost")
+        assert result.get("hostname") == "unknownhost"
+
+
+# ===================================================================
+# 16. Version resolution (_git / _file_sha256 / _resolve_version) + --version
+# ===================================================================
+
+class TestGitHelper:
+    def test_returns_stripped_stdout_on_success(self):
+        with patch("autossh.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="v0.1\n")
+            assert autossh._git(["describe"], "/repo") == "v0.1"
+
+    def test_returns_none_on_nonzero_exit(self):
+        with patch("autossh.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=128, stdout="")
+            assert autossh._git(["describe"], "/repo") is None
+
+    def test_returns_none_when_git_missing(self):
+        with patch("autossh.subprocess.run", side_effect=FileNotFoundError):
+            assert autossh._git(["describe"], "/repo") is None
+
+    def test_returns_none_on_timeout(self):
+        with patch("autossh.subprocess.run",
+                   side_effect=autossh.subprocess.TimeoutExpired("git", 5)):
+            assert autossh._git(["describe"], "/repo") is None
+
+    def test_anchors_lookup_with_dash_C(self):
+        with patch("autossh.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="x")
+            autossh._git(["describe", "--tags"], "/some/dir")
+            argv = mock_run.call_args[0][0]
+            assert argv[:3] == ["git", "-C", "/some/dir"]
+
+
+class TestFileSha256:
+    def test_hashes_file_contents(self):
+        import hashlib as _h
+        with patch("builtins.open", mock_open(read_data=b"hello")):
+            expected = _h.sha256(b"hello").hexdigest()[:12]
+            assert autossh._file_sha256("/x") == expected
+
+    def test_missing_file_returns_unknown(self):
+        with patch("builtins.open", side_effect=OSError("nope")):
+            assert autossh._file_sha256("/x") == "unknown"
+
+
+class TestResolveVersion:
+    """Precedence: tag/describe -> commit hash -> checksum; file-level dirty."""
+
+    def _sha(self):
+        return patch("autossh._file_sha256", return_value="cb724366774d")
+
+    def test_clean_on_tag(self):
+        # describe -> "v0.1", file-level status -> "" (clean)
+        with patch("autossh._git", side_effect=["v0.1", ""]), self._sha():
+            assert autossh._resolve_version() == "v0.1"
+
+    def test_clean_past_tag(self):
+        with patch("autossh._git",
+                   side_effect=["v0.1-368-g70438e1", ""]), self._sha():
+            assert autossh._resolve_version() == "v0.1-368-g70438e1"
+
+    def test_dirty_file_appends_sha(self):
+        # describe ok, status reports THIS file modified -> dirty + checksum
+        with patch("autossh._git",
+                   side_effect=["v0.1-368-g70438e1", " M autossh.py"]), self._sha():
+            assert autossh._resolve_version() == (
+                "v0.1-368-g70438e1-dirty (sha256:cb724366774d)")
+
+    def test_no_git_falls_back_to_checksum(self):
+        # describe -> None (no git / not a repo): checksum only, no status probe
+        with patch("autossh._git", return_value=None) as mock_git, self._sha():
+            assert autossh._resolve_version() == "sha256:cb724366774d"
+            mock_git.assert_called_once()
+
+
+class TestVersionFlag:
+    def test_version_flag_prints_and_exits(self, capsys):
+        with patch("autossh._resolve_version", return_value="v9.9"):
+            with patch("sys.argv", ["prog", "--version"]):
+                with pytest.raises(SystemExit) as exc:
+                    parse_cli_args()
+        assert exc.value.code == 0
+        assert "autossh v9.9" in capsys.readouterr().out
+
+    def test_short_flag_works_without_required_args(self, capsys):
+        # -V must short-circuit before the required -H/-l/-r are enforced.
+        with patch("autossh._resolve_version", return_value="v9.9"):
+            with patch("sys.argv", ["prog", "-V"]):
+                with pytest.raises(SystemExit) as exc:
+                    parse_cli_args()
+        assert exc.value.code == 0
+        assert "autossh v9.9" in capsys.readouterr().out
+
+
+# ===================================================================
+# 17. SshConfigResolver.resolve_proxy (ProxyJump / ProxyCommand)
+# ===================================================================
+
+class TestResolveProxy:
+    @patch("autossh.SshConfigResolver.resolve",
+           return_value=("bastion.example", "bob", ["/k"]))
+    @patch("autossh.SshConfigResolver.lookup",
+           return_value={"proxyjump": "bastion"})
+    def test_proxyjump_returns_gateway_connection(self, mock_lookup, mock_resolve):
+        gw = SshConfigResolver().resolve_proxy("target")
+        assert isinstance(gw, autossh.Connection)
+        assert gw.host == "bastion.example"
+
+    @patch("autossh.SshConfigResolver.resolve",
+           return_value=("bastion.example", "bob", None))
+    @patch("autossh.SshConfigResolver.lookup",
+           return_value={"proxyjump": "bastion"})
+    def test_proxyjump_without_identityfile(self, mock_lookup, mock_resolve):
+        # Real fabric Connection: a jump host with no IdentityFile used to
+        # raise TypeError here.
+        gw = SshConfigResolver().resolve_proxy("target")
+        assert isinstance(gw, autossh.Connection)
+        assert gw.connect_kwargs["timeout"] == autossh.CONNECT_TIMEOUT
+
+    @patch("autossh.SshConfigResolver.lookup",
+           return_value={"proxycommand": "ssh -W %h:%p bastion"})
+    def test_proxycommand_returns_command_string(self, mock_lookup):
+        assert SshConfigResolver().resolve_proxy("t") == "ssh -W %h:%p bastion"
+
+    @patch("autossh.SshConfigResolver.lookup", return_value={"hostname": "x"})
+    def test_no_proxy_returns_none(self, mock_lookup):
+        assert SshConfigResolver().resolve_proxy("t") is None
+
+    @patch("autossh.SshConfigResolver.lookup", return_value={"proxyjump": "none"})
+    def test_proxyjump_none_returns_none(self, mock_lookup):
+        assert SshConfigResolver().resolve_proxy("t") is None
+
+
+# ===================================================================
+# 18. Probe timeout is configurable
+# ===================================================================
+
+class TestProbeTimeout:
+    def test_make_strategy_passes_probe_timeout(self):
+        assert make_strategy("reverse", 22, 12345, probe_timeout=7).probe_timeout == 7
+        assert make_strategy("forward", 8080, 80, probe_timeout=7).probe_timeout == 7
+
+    def test_reverse_check_uses_probe_timeout(self):
+        s = ReverseTunnelStrategy(22, 12345, probe_timeout=9)
+        conn = MagicMock()
+        conn.transport.is_active.return_value = True
+        conn.transport.open_channel.return_value = MagicMock()
+        s.check_health(conn)
+        assert conn.transport.open_channel.call_args.kwargs["timeout"] == 9

@@ -1,0 +1,142 @@
+# autossh
+
+A Python script that creates and maintains a persistent SSH tunnel —
+**reverse by default, or forward with `-m forward`**. It survives network
+drops, SSH disconnects, and transient failures through automatic reconnection
+with exponential backoff.
+
+## How it works
+
+1. Parses CLI arguments and reads `~/.ssh/config` (including `~/.ssh/config.d/*`).
+2. Takes a per-tunnel lock in `~/.local/state/autossh/`, so a second copy of the
+   same tunnel on the same host is refused (it exits naming the first's pid).
+3. Opens an SSH connection via [Fabric](https://www.fabfile.org/).
+4. Reverse mode, on that connection and before asking for the forward: frees
+   the remote port of a *stale* ssh session — typically this tool's own previous
+   session after a silent network drop, which the remote otherwise keeps for
+   ~2 hours. Stale means its SSH connection has received nothing for 3
+   keep-alive intervals (30 s by default) or is closing. A live session holding
+   the port (e.g. another copy of this tool, on another host), an sshd with no
+   client connection (a daemon) and any process that is not an ssh session are
+   left alone: the forward is then refused and this copy retries with backoff,
+   as a standby. Done on every (re)connect.
+5. Establishes the port-forward. Reverse: traffic arriving at `<remote_port>`
+   on the remote host is forwarded to `<local_port>` on the local machine.
+   While the local service is down (e.g. restarting), each such connection is
+   closed, but the tunnel itself stays up.
+6. Sends a periodic transport-level keep-alive (an `SSH_MSG_IGNORE` — no remote
+   command, so it never opens a PAM session on the remote) to keep the link
+   warm and surface a dead connection.
+7. Every 3rd keep-alive cycle, verifies the tunnel end-to-end without running a
+   remote command: reverse mode opens a `direct-tcpip` channel to the remote
+   reverse port (PAM-silent); forward mode connects to the local listener.
+8. If N consecutive keep-alive pings fail, the SSH connection is torn down and
+   re-established.
+9. If the reverse-tunnel check fails, only the tunnel is recycled (SSH stays up).
+   Every wait on the remote's reply — each cleanup command, the forward request,
+   tearing a forward down — is bounded (10 s; 20 s for a command). If no reply
+   comes, the link is treated as dead and the SSH connection is re-established,
+   so a silent drop is recovered in about a minute, and a stop signal is obeyed
+   within ~10 s.
+10. Any unexpected exception triggers a full reconnect with exponential backoff
+    (1 s → 2 s → 4 s … capped at 60 s).
+
+## Prerequisites
+
+- Python 3.9+ on Linux/Unix (current paramiko requires 3.9; **3.12** is the
+  tested baseline)
+- `pip install fabric paramiko invoke`
+- Reverse mode's stale-session cleanup needs passwordless `sudo` for `ss` on the
+  remote (it runs `sudo -n`, which never prompts). Without it the cleanup is
+  skipped with a warning, and a reconnect after a silent drop waits until the
+  remote drops the dead session itself. The kill runs as the remote user, so it
+  can only end that user's own sessions.
+- A session that sends nothing for 3 of this copy's keep-alive intervals looks
+  stale to the cleanup and is killed. Run copies of one tunnel with the same
+  `-i` (it must be at least 1). A plain `ssh -R` holding the same port is at
+  risk when idle if its `ServerAliveInterval` is unset or longer than 3 × `-i`
+  (e.g. 60 s against the default `-i 10`).
+
+## Installation
+
+```bash
+make install
+```
+
+## Usage
+
+```bash
+# minimal (reverse)
+python autossh.py -H my.server.org -l 22 -r 12345
+
+# all options (reverse)
+python autossh.py -H my.server.org -u alice -l 22 -r 12345 -i 5 -c 3 -g 30
+
+# forward tunnel (ssh -L)
+python autossh.py -m forward -H my.server.org -l 8080 -r 80
+
+# print version and exit
+python autossh.py --version
+```
+
+| Flag | Long form | Default | Description |
+|------|-----------|---------|-------------|
+| `-H` | `--remote-host` | *(required)* | Remote server hostname or IP |
+| `-u` | `--remote-user` | SSH config | Remote SSH username |
+| `-m` | `--mode` | `reverse` | Tunnel direction: `reverse` (`-R`) or `forward` (`-L`) |
+| `-l` | `--local-port` | *(required)* | Local port (reverse: forward target; forward: listener) |
+| `-r` | `--remote-port` | *(required)* | Remote port (reverse: listener; forward: forward target) |
+| `-i` | `--keep-alive-interval` | `10` | Seconds between keep-alive pings |
+| `-c` | `--keep-alive-count` | `3` | Consecutive failures before reconnect |
+| `-g` | `--gate-time` | `30` | Min seconds a session must stay up before the backoff resets (anti fast-flap) |
+| `-V` | `--version` | | Print version (git describe / `sha256`) and exit |
+
+Logs are written to `~/.local/log/autossh.log` (DEBUG) and stderr (INFO).
+
+## Running tests
+
+### Unit tests
+
+```bash
+make test
+```
+
+Runs `test_autossh.py` with pytest. No SSH connection required — all network
+calls are mocked.
+
+### Integration tests (Docker)
+
+The integration suite spins up three containers:
+
+| Container | Role |
+|-----------|------|
+| `sshd` | OpenSSH server (Alpine) — generates a fresh keypair on first start |
+| `toxiproxy` | Network fault injector (Shopify toxiproxy) |
+| `autossh` | Runs `test_integration.py` against the other two |
+
+```bash
+# build images and run the full integration suite
+make docker-test
+
+# build only (no run)
+make docker-build
+
+# tear down containers and volumes
+make docker-clean
+```
+
+The autossh container connects through toxiproxy so that the tests can
+inject latency, connection resets, and bandwidth limits to verify reconnection
+behaviour.
+
+## Project structure
+
+```
+autossh.py            # main script
+test_autossh.py       # unit tests (mocked)
+test_integration.py   # integration tests (Docker only)
+Dockerfile.autossh    # image that runs the integration tests
+Dockerfile.sshd       # OpenSSH server image
+docker-compose.yml    # wires up sshd + toxiproxy + autossh
+Makefile              # install / test / docker-test targets
+```

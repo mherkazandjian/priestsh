@@ -1,0 +1,49 @@
+services:
+  sshd:
+    build:
+      context: .
+      dockerfile: Dockerfile.sshd
+    # sshd marks session processes non-dumpable: without SYS_PTRACE even root's
+    # `ss -p` can't name the sshd holding a forwarded port (a real host's root can).
+    cap_add:
+      - SYS_PTRACE
+    volumes:
+      - ssh-keys:/ssh-keys
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "22"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:latest
+    depends_on:
+      sshd:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/toxiproxy-cli", "list"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+
+  autossh:
+    build:
+      context: .
+      dockerfile: Dockerfile.autossh
+    depends_on:
+      toxiproxy:
+        condition: service_healthy
+      sshd:
+        condition: service_healthy
+    volumes:
+      - ssh-keys:/ssh-keys:ro
+    environment:
+      - TOXIPROXY_HOST=toxiproxy
+      - SSHD_HOST=sshd
+      - SSH_KEY_PATH=/ssh-keys/id_ed25519
+      - SSH_USER=testuser
+      - REMOTE_PORT=19999
+      - LOCAL_PORT=22
+
+volumes:
+  ssh-keys:

@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# test / tool caches
+.pytest_cache/
+.hypothesis/
+.coverage
+
+# logs
+*.log

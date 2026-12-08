@@ -1,0 +1,1359 @@
+"""
+<keywords>
+test, python, persistent, ssh, tunnel, reverse, forward, connection, keepalive
+</keywords>
+<description>
+Create a persistent SSH tunnel (reverse or forward) and keep it alive.
+
+Purpose:
+    Establish and maintain an SSH tunnel that survives network hiccups, SSH
+    disconnects, and transient failures via automatic reconnection with
+    exponential backoff. Two modes:
+      - reverse (default, ssh -R): traffic arriving at <remote_port> on the
+        remote host is forwarded to <local_port> on the local machine.
+      - forward (ssh -L): traffic arriving at <local_port> on the local
+        machine is forwarded to <remote_port> on the remote host.
+
+Architecture (single file, organized into small classes):
+    SshConfigResolver   parses ~/.ssh/config + ~/.ssh/config.d/**/*
+    BackoffPolicy       1 -> 2 -> 4 -> ... -> 60 s exponential backoff
+    HealthMonitor       counts keep-alives + decides when to probe the tunnel
+    TunnelStrategy      ABC; ReverseTunnelStrategy / ForwardTunnelStrategy
+                        own the mode-specific differences (open + check_health
+                        + needs_remote_cleanup).
+    reverse_forward     ssh -R on paramiko directly (not fabric's forward_remote):
+                        a local service that is down closes just the forwarded
+                        connection, never the SSH session.
+    TransportWatchdog   closes the SSH transport when a step that waits on the
+                        remote's reply overruns (a silently dead link).
+    GuardedForward      a TunnelStrategy's forward, with its set-up and its
+                        tear-down each under a TransportWatchdog.
+    PersistentTunnel    drives the SSH connection + retry/recovery loop;
+                        delegates mode-specific work to its TunnelStrategy.
+    RemoteCleanup       before each SSH session's reverse tunnel is set up,
+                        kills a *stale* ssh session still holding the remote
+                        port; live holders and non-ssh processes are left alone.
+
+Failure recovery (innermost -> outermost):
+    1. Tunnel-check failure -> raise TunnelCheckFailed -> the tunnel context
+       is recreated inside the same SSH connection.
+    2. N consecutive keep-alive failures (N = --keep-alive-count) -> raise
+       SshConnectionFailed -> the whole SSH connection is torn down and
+       re-opened.
+    3. Any other exception (paramiko, socket, OS, ...) -> caught at the
+       outermost loop, logged, retried with exponential backoff. The backoff
+       resets only after a session stays up past --gate-time (default 30s), so
+       a connect-then-die loop climbs 1 -> 2 -> ... -> 60s instead of flapping
+       (cf. C autossh's AUTOSSH_GATETIME).
+    Every step that waits on the remote's reply -- each cleanup command, the
+    forward request, and tearing a forward down (after any of the above, or
+    on a signal) -- runs under a TransportWatchdog. On a silently dead link
+    no reply comes; after REPLY_TIMEOUT (a cleanup command: plus
+    REMOTE_COMMAND_TIMEOUT) the transport is closed and the session
+    reconnects (layer 2). So a silent drop is recovered in about a minute,
+    not TCP's ~15 min, and a signal is obeyed within ~REPLY_TIMEOUT. Nothing
+    is ever done on a closed transport -- fabric would silently log in again,
+    skipping the cleanup -- so a layer-1 recreate on a dead link becomes a
+    layer-2 reconnect.
+    Reverse mode, at the start of EVERY SSH session (the first and each
+    reconnect): kill a *stale* ssh session still holding the remote port --
+    typically our own previous session that died silently, which the remote
+    keeps until its own dead-peer detection fires (~2 h with OpenSSH
+    defaults). Stale = an sshd process whose SSH connection received no data
+    for STALE_AFTER_KEEPALIVES keep-alive intervals (of THIS copy's -i), or
+    is closing. A live holder (e.g. another copy of this tool with the same
+    -i), an sshd with no client connection (a daemon) and any non-ssh process
+    are left alone: this copy's forward is then refused and it retries with
+    backoff, as a standby.
+    Not done on a layer-1 recreate inside a live session, where the holder
+    may be that session itself.
+    One copy per tunnel per host: a lock in ~/.local/state/autossh refuses a
+    second.
+    SIGTERM / SIGHUP / Ctrl-C exit cleanly.
+    The script should **never** crash/die under normal operation.
+
+Liveness probing never runs a command on the remote, so the remote's auth log
+    is NOT flooded with pam_unix(sshd:session) open/close entries:
+      - keep-alive: paramiko's protocol keepalive + an SSH_MSG_IGNORE on the
+        connection (detects a dead SSH transport).
+      - reverse tunnel-check: a direct-tcpip channel opened to
+        127.0.0.1:<remote_port> on the remote. sshd handles this as a forward
+        channel (a connect(), not a session) — PAM-silent — yet it is a true
+        end-to-end probe of the actual reverse listener, so it catches a "live
+        drop" (connection up but forward silently dead) that a transport check
+        would miss.
+      - forward tunnel-check: a local socket connect to 127.0.0.1:<local_port>.
+
+Pre-requisites:
+    pip install invoke fabric paramiko
+
+Usage examples:
+    # reverse (default):  ssh -R 12345:localhost:22 my.server.org
+    python autossh.py -H my.server.org -l 22 -r 12345
+
+    # forward:            ssh -L 8080:localhost:80 my.server.org
+    python autossh.py -m forward -H my.server.org -l 8080 -r 80
+</description>
+"""
+import os
+import re
+import sys
+import time
+import glob
+import fcntl
+import hashlib
+import ipaddress
+import signal
+import socket
+import logging
+import argparse
+import threading
+import contextlib
+import subprocess
+
+import invoke
+from fabric import Connection
+from fabric.tunnels import Tunnel
+from paramiko.config import SSHConfig
+from paramiko.ssh_exception import SSHException
+
+
+logger = logging.getLogger("autossh")
+
+
+# ---------------------------------------------------------------------------
+# Tunable defaults (operator-facing ones are also exposed as CLI flags)
+# ---------------------------------------------------------------------------
+
+CONNECT_TIMEOUT = 30              # s; bound conn.open() so a black-holed peer can't hang it
+PROBE_TIMEOUT = 2                 # s; tunnel-check probe timeout (direct-tcpip / local socket)
+TUNNEL_RECREATE_DELAY = 1         # s; pause between tunnel-context recreations
+DEFAULT_TUNNEL_CHECK_EVERY = 3    # run the end-to-end tunnel check every Nth keep-alive tick
+DEFAULT_TUNNEL_CHECK_RETRIES = 3  # consecutive tunnel-check failures -> escalate to full reconnect
+REPLY_TIMEOUT = 10                # s; bound each wait for the remote's reply (forward set-up / tear-down)
+REMOTE_COMMAND_TIMEOUT = 10       # s; bound each cleanup command (a stalled sudo must not hang a reconnect)
+STALE_AFTER_KEEPALIVES = 3        # an ssh session silent for this many keep-alive intervals is stale
+LOCAL_CONNECT_TIMEOUT = 5         # s; reverse mode: connect a forwarded connection to the local service
+UNREACHABLE_WARN_EVERY = 60       # s; at most one "local service unreachable" warning per this
+LOCK_DIR = "~/.local/state/autossh"  # one lock file per tunnel: refuses a second copy on this host
+
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+
+class TunnelCheckFailed(Exception):
+    """The periodic tunnel health probe failed (reverse or forward mode)."""
+
+class SshConnectionFailed(Exception):
+    """The SSH connection is dead or unusable: reconnect (layer 2)."""
+
+class ForwardRefused(Exception):
+    """On a live connection, the remote refused to set up the forward: its
+    port is taken (e.g. by a live session) or forwarding is not allowed."""
+
+
+# ---------------------------------------------------------------------------
+# Signal handling
+# ---------------------------------------------------------------------------
+
+def _handle_signal(signum, frame):
+    """Handle SIGTERM / SIGHUP for a clean shutdown."""
+    name = signal.Signals(signum).name
+    logger.info("received %s, shutting down", name)
+    sys.exit(0)
+
+
+def install_signal_handlers():
+    """Install SIGTERM / SIGHUP handlers. Call from main(), not at import."""
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGHUP, _handle_signal)
+
+
+# ---------------------------------------------------------------------------
+# SSH config resolution
+# ---------------------------------------------------------------------------
+
+def connect_kwargs_for(identity_files):
+    """Fabric ``connect_kwargs`` for a connection: always bound the TCP connect
+    with ``CONNECT_TIMEOUT``; pass ``key_filename`` only when the SSH config
+    names IdentityFile(s).
+
+    Fabric merges ``key_filename`` with ``list.extend()``, so passing ``None``
+    (a host with no IdentityFile, e.g. ``-H 1.2.3.4``) raised ``TypeError``
+    inside ``Connection()`` -- and since the outer loop retries every
+    exception, the tunnel retried forever without ever connecting. Leaving the
+    key out lets paramiko fall back to the default keys (``~/.ssh/id_*``) and
+    the agent, as ``ssh`` does. Build every ``Connection`` with this."""
+    kwargs = {"timeout": CONNECT_TIMEOUT}
+    if identity_files:
+        kwargs["key_filename"] = identity_files
+    return kwargs
+
+
+class SshConfigResolver:
+    """Parse ~/.ssh/config and ~/.ssh/config.d/**/* and resolve host aliases."""
+
+    DEFAULT_CONFIG = "~/.ssh/config"
+    DEFAULT_CONFIG_D = "~/.ssh/config.d/"
+
+    def __init__(self, config_path=None, config_d_path=None):
+        self.config_path = os.path.expanduser(config_path or self.DEFAULT_CONFIG)
+        self.config_d_path = os.path.expanduser(config_d_path or self.DEFAULT_CONFIG_D)
+
+    def lookup(self, host_alias):
+        config = SSHConfig()
+        if os.path.exists(self.config_path):
+            try:
+                with open(self.config_path) as fobj:
+                    config.parse(fobj)
+            except Exception as exc:
+                logger.warning("could not parse main SSH config %s: %s",
+                               self.config_path, exc)
+
+        if os.path.exists(self.config_d_path):
+            for path in glob.glob(os.path.join(self.config_d_path, "**/*"),
+                                  recursive=True):
+                if os.path.isfile(path):
+                    try:
+                        with open(path) as fobj:
+                            config.parse(fobj)
+                    except Exception as exc:
+                        # config.d may contain editor backups / READMEs / etc.
+                        # Demote to DEBUG so the log doesn't get spammy.
+                        logger.debug("could not parse config file %s: %s",
+                                     path, exc)
+        return config.lookup(host_alias)
+
+    def resolve(self, host_alias):
+        """Return (hostname, user, identity_files) for the given alias.
+
+        identity_files is a list of expanded paths (all IdentityFile entries
+        from the SSH config), or None when no IdentityFile is configured.
+        """
+        host_config = self.lookup(host_alias)
+        hostname = host_config.get("hostname", host_alias)
+        user = host_config.get("user", None)
+        identity_files = host_config.get("identityfile", None)
+        if identity_files:
+            identity_files = [os.path.expanduser(p) for p in identity_files]
+        return hostname, user, identity_files
+
+    def resolve_proxy(self, host_alias):
+        """Return a Fabric ``gateway`` for the host's ProxyJump/ProxyCommand, or
+        None. paramiko already parses these from the SSH config; the rest of the
+        resolver dropped them, so a bastion-routed host connected *directly* and
+        silently failed. ProxyJump -> a gateway ``Connection`` (recursively
+        resolved through this same Include-aware resolver); ProxyCommand -> the
+        command string (Fabric runs it). ProxyJump wins when both are present,
+        matching OpenSSH. Only the first hop of a comma-separated ProxyJump
+        chain is honored (the common single-bastion case)."""
+        cfg = self.lookup(host_alias)
+        proxyjump = cfg.get("proxyjump")
+        if proxyjump and proxyjump.lower() != "none":
+            first_hop = proxyjump.split(",")[0].strip()
+            jump_host, jump_user, jump_keys = self.resolve(first_hop)
+            return Connection(host=jump_host, user=jump_user,
+                              connect_kwargs=connect_kwargs_for(jump_keys))
+        proxycommand = cfg.get("proxycommand")
+        if proxycommand:
+            return proxycommand
+        return None
+
+
+# Module-level wrappers for back-compat (tests patch these names).
+def load_ssh_config(host_alias):
+    return SshConfigResolver().lookup(host_alias)
+
+
+def get_connection_details(remote_host):
+    return SshConfigResolver().resolve(remote_host)
+
+
+def get_proxy_gateway(remote_host):
+    return SshConfigResolver().resolve_proxy(remote_host)
+
+
+# ---------------------------------------------------------------------------
+# Retry helper
+# ---------------------------------------------------------------------------
+
+class BackoffPolicy:
+    """Exponential backoff: 1, 2, 4, 8, ... up to a cap.
+
+    Owns the *whole* retry-reset policy. ``reset_if_session_outlived`` resets
+    only when a session stayed up past ``gate_time`` (cf. C autossh's
+    AUTOSSH_GATETIME): resetting on a bare successful auth would let a
+    connect-then-die loop pin the backoff at its minimum and hammer the remote
+    with a fresh login every ~1s, so the reset decision and the threshold both
+    live here rather than being split into the connection driver.
+    """
+
+    def __init__(self, initial=1, maximum=60, gate_time=30):
+        self.initial = initial
+        self.maximum = maximum
+        self.gate_time = gate_time
+        self.current = initial
+
+    def reset(self):
+        self.current = self.initial
+
+    def reset_if_session_outlived(self, uptime):
+        """Reset the backoff iff the session lasted >= gate_time. Returns True
+        if it reset, False if the session died too fast (backoff kept to grow)."""
+        if uptime >= self.gate_time:
+            self.reset()
+            return True
+        return False
+
+    def sleep_and_advance(self):
+        time.sleep(self.current)
+        self.current = min(self.current * 2, self.maximum)
+
+
+# ---------------------------------------------------------------------------
+# Health monitor
+# ---------------------------------------------------------------------------
+
+class HealthMonitor:
+    """Tracks keep-alive bookkeeping and the every-Nth tunnel-check cadence."""
+
+    TUNNEL_CHECK_EVERY = DEFAULT_TUNNEL_CHECK_EVERY  # default; overridable per-instance
+
+    def __init__(self, tunnel_check_every=None):
+        self.counter = 0
+        self.consecutive_failures = 0
+        self.tunnel_check_every = tunnel_check_every or self.TUNNEL_CHECK_EVERY
+
+    def note_keepalive(self, ok: bool):
+        self.counter += 1
+        if ok:
+            self.consecutive_failures = 0
+        else:
+            self.consecutive_failures += 1
+
+    def should_check_tunnel(self) -> bool:
+        return self.counter % self.tunnel_check_every == 0
+
+
+# ---------------------------------------------------------------------------
+# Tunnel strategies
+# ---------------------------------------------------------------------------
+
+class TunnelStrategy:
+    """Base class. Each mode (reverse / forward) implements these three."""
+
+    local_port: int
+    remote_port: int
+
+    def open(self, conn):
+        """Return the forward as a context manager (reverse: reverse_forward;
+        forward: Fabric's forward_local)."""
+        raise NotImplementedError
+
+    def check_health(self, conn) -> bool:
+        """Probe the tunnel; True if healthy."""
+        raise NotImplementedError
+
+    def needs_remote_cleanup(self) -> bool:
+        return False
+
+
+@contextlib.contextmanager
+def reverse_forward(conn, remote_port, local_port, local_host="localhost"):
+    """``ssh -R remote_port:local_host:local_port`` on ``conn``'s transport:
+    fabric's ``forward_remote``, minus two defects.
+
+    - fabric connects to the local service inside paramiko's transport
+      thread, with no error handling, and paramiko treats any exception there
+      as fatal to the transport. So while the local service was down, every
+      forwarded connection -- a guest's, or the tunnel check's, which loops
+      back through the forward -- killed the whole SSH session, and the
+      tunnel reconnected every check until the service was back. Here the
+      handler only starts a thread; the connect happens there, and a failure
+      closes just that forwarded connection (one warning per
+      ``UNREACHABLE_WARN_EVERY``). The tunnel check still passes: it tests
+      the remote listener, which is fine.
+    - fabric's teardown stops the relay threads one at a time, up to 1 s each
+      (their ``select`` timeout); here all are told to stop, then joined.
+
+    The relay is fabric's ``Tunnel``. It uses ``conn.transport`` directly, so
+    it never logs in again by itself; the caller makes sure the transport is
+    up (GuardedForward does), and bounds the set-up and teardown waits."""
+    transport = conn.transport
+    lock = threading.Lock()
+    tunnels = []
+    state = {"closed": False, "warned": float("-inf"), "quiet": 0}
+
+    def unreachable(exc):
+        with lock:
+            now = time.monotonic()
+            loud = now - state["warned"] >= UNREACHABLE_WARN_EVERY
+            if loud:
+                quiet, state["warned"], state["quiet"] = state["quiet"], now, 0
+            else:
+                state["quiet"] += 1
+        if loud:
+            more = f"; {quiet} more since the last warning" if quiet else ""
+            logger.warning("cannot reach the local service %s:%s (%s): closing the "
+                           "forwarded connection; the tunnel stays up%s",
+                           local_host, local_port, exc, more)
+        else:
+            logger.debug("cannot reach the local service %s:%s (%s)",
+                         local_host, local_port, exc)
+
+    def connect(channel):
+        sock = socket.socket()
+        try:
+            sock.settimeout(LOCAL_CONNECT_TIMEOUT)
+            sock.connect((local_host, local_port))
+            sock.settimeout(None)
+        except OSError as exc:
+            sock.close()
+            unreachable(exc)        # say why before the client sees the close
+            channel.close()
+            return
+        with lock:
+            if not state["closed"]:
+                tunnel = Tunnel(channel=channel, sock=sock, finished=threading.Event())
+                tunnels.append(tunnel)
+                tunnel.start()
+                return
+        sock.close()               # the forward was torn down meanwhile
+        channel.close()
+
+    def handler(channel, origin, server):
+        # Runs in paramiko's transport thread: must neither block nor raise.
+        try:
+            threading.Thread(target=connect, args=(channel,), daemon=True,
+                             name="autossh-forward-connect").start()
+        except Exception as exc:
+            logger.warning("cannot handle a forwarded connection: %s", exc)
+
+    transport.request_port_forward(address="localhost", port=remote_port,
+                                   handler=handler)
+    try:
+        yield
+    finally:
+        with lock:
+            state["closed"] = True
+            live = list(tunnels)
+        for tunnel in live:
+            tunnel.finished.set()
+        for tunnel in live:
+            tunnel.join()
+        transport.cancel_port_forward(address="localhost", port=remote_port)
+
+
+class ReverseTunnelStrategy(TunnelStrategy):
+    """ssh -R: remote_port on the remote host -> localhost:local_port."""
+
+    def __init__(self, local_port, remote_port, probe_timeout=PROBE_TIMEOUT):
+        self.local_port = local_port
+        self.remote_port = remote_port
+        self.probe_timeout = probe_timeout
+
+    def describe(self):
+        return (f"reverse tunnel: remote port {self.remote_port} "
+                f"-> local port {self.local_port}")
+
+    def open(self, conn):
+        return reverse_forward(conn, self.remote_port, self.local_port)
+
+    def check_health(self, conn):
+        # End-to-end probe of the reverse listener with NO remote command: open
+        # a direct-tcpip channel to 127.0.0.1:<remote_port> on the remote. sshd
+        # services this as a port-forward channel (a plain connect(), NOT a
+        # login session), so it never calls pam_open_session() — no
+        # pam_unix(sshd:session) entry — and it reuses the existing transport,
+        # so no re-auth. The open succeeds iff the remote reverse listener is
+        # alive and accepting, i.e. "is the tunnel actually usable right now?".
+        # This catches a "live drop" (connection up, forward silently dead) that
+        # a transport-liveness check would miss. A successful probe loops back
+        # through the -R forward and briefly connects to the local service, then
+        # closes — identical to what the old `nc -zv` check did.
+        try:
+            transport = conn.transport
+            if transport is None or not transport.is_active():
+                return False
+            chan = transport.open_channel(
+                "direct-tcpip",
+                ("127.0.0.1", self.remote_port),
+                ("127.0.0.1", 0),
+                timeout=self.probe_timeout,
+            )
+            chan.close()
+        except Exception as e:
+            logger.warning("reverse tunnel check failed: %s", e)
+            return False
+        return True
+
+    def needs_remote_cleanup(self):
+        return True
+
+
+class ForwardTunnelStrategy(TunnelStrategy):
+    """ssh -L: local_port on the local machine -> remote's localhost:remote_port."""
+
+    def __init__(self, local_port, remote_port, probe_timeout=PROBE_TIMEOUT):
+        self.local_port = local_port
+        self.remote_port = remote_port
+        self.probe_timeout = probe_timeout
+
+    def describe(self):
+        return (f"forward tunnel: local port {self.local_port} "
+                f"-> remote port {self.remote_port}")
+
+    def open(self, conn):
+        # Fabric's forward_local runs the bind in a TunnelManager thread and
+        # swallows failures silently, leaving the context manager "succeed"
+        # with no local listener. Probe the bind synchronously here so the
+        # operator sees a real error instead of mysterious refused connections.
+        self._preflight_bind()
+        return conn.forward_local(
+            local_port=self.local_port,
+            remote_host="localhost",
+            remote_port=self.remote_port)
+
+    def _preflight_bind(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind(("127.0.0.1", self.local_port))
+        except OSError as exc:
+            raise RuntimeError(
+                f"cannot bind local port {self.local_port}: {exc}. "
+                f"Check that the port is free and that you have permission "
+                f"to bind it (ports <1024 need root)."
+            ) from exc
+        finally:
+            sock.close()
+
+    def check_health(self, conn):
+        # Listener is local to this process; probe by connecting to 127.0.0.1.
+        try:
+            with socket.create_connection(("127.0.0.1", self.local_port),
+                                          timeout=self.probe_timeout):
+                return True
+        except OSError as e:
+            logger.warning("forward tunnel check failed: %s", e)
+            return False
+
+
+def make_strategy(mode, local_port, remote_port, probe_timeout=PROBE_TIMEOUT):
+    if mode == "reverse":
+        return ReverseTunnelStrategy(local_port, remote_port, probe_timeout)
+    if mode == "forward":
+        return ForwardTunnelStrategy(local_port, remote_port, probe_timeout)
+    raise ValueError(f"unknown mode: {mode!r}")
+
+
+# ---------------------------------------------------------------------------
+# Persistent tunnel
+# ---------------------------------------------------------------------------
+
+class TransportWatchdog:
+    """Close the SSH transport if a step that waits on the remote overruns.
+
+    paramiko waits for the remote's reply with no time limit at several points
+    this tool goes through: opening a channel and starting a command (invoke's
+    own ``timeout`` starts only after both), ``request_port_forward``, and
+    ``cancel_port_forward`` when a forward is torn down. On a silently dead
+    link no reply ever comes, so each would sit there until TCP's retransmit
+    timeout (~15 min) -- and a SIGTERM with it. Closing the transport wakes
+    every one of those waits at once.
+
+    Armed on creation; ``cancel()`` disarms it. Once ``cancel()`` has returned,
+    ``fired`` is final: a timer that had not fired by then never will. Usable
+    as a context manager, which cancels on exit."""
+
+    def __init__(self, conn, timeout, what):
+        self.fired = False
+        self.what = what
+        self.timeout = timeout
+        self._conn = conn
+        self._cancelled = False
+        self._lock = threading.Lock()
+        self._timer = threading.Timer(timeout, self._fire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    @property
+    def reason(self):
+        return f"{self.what} did not finish within {self.timeout}s"
+
+    def _fire(self):
+        with self._lock:
+            if self._cancelled:
+                return
+            self.fired = True
+        logger.warning("%s; closing the SSH transport", self.reason)
+        transport = getattr(self._conn, "transport", None)
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception as exc:
+                logger.debug("closing the transport failed: %s", exc)
+
+    def cancel(self):
+        with self._lock:
+            self._cancelled = True
+        self._timer.cancel()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.cancel()
+        return False
+
+
+def require_connection(conn, when):
+    """Raise SshConnectionFailed unless ``conn``'s transport is still up.
+
+    Fabric's ``@opens`` silently logs in again when a Connection whose
+    transport is gone is used (``conn.run``, ``conn.forward_remote``, ...) --
+    a session without the cleanup and keep-alive set-up of a real one. Check
+    first, and let the caller reconnect properly instead."""
+    if not conn.is_connected:
+        raise SshConnectionFailed(f"the SSH connection is gone ({when})")
+
+
+class GuardedForward:
+    """A TunnelStrategy's forward, as a context manager whose set-up and
+    tear-down are each bounded by a TransportWatchdog (``REPLY_TIMEOUT``).
+
+    Set-up raises SshConnectionFailed if the connection is gone or dies, or
+    the request gets no reply in time, and ForwardRefused if the remote says
+    no on a live connection. Tear-down raises SshConnectionFailed if the
+    watchdog had to close the transport -- in place of the TunnelCheckFailed
+    being handled, so the caller reconnects instead of recreating the forward
+    on a dead link -- except while the process is exiting (SystemExit /
+    KeyboardInterrupt), which always goes through, even if the teardown
+    itself fails."""
+
+    def __init__(self, conn, strategy):
+        self.conn = conn
+        self.strategy = strategy
+        self._forward = None
+
+    def __enter__(self):
+        require_connection(self.conn, "before the forward request")
+        self._forward = self.strategy.open(self.conn)
+        guard = TransportWatchdog(self.conn, REPLY_TIMEOUT, "the forward request")
+        try:
+            try:
+                result = self._forward.__enter__()
+            finally:
+                guard.cancel()
+        except Exception as exc:
+            if guard.fired:
+                raise SshConnectionFailed(guard.reason) from exc
+            if not self.conn.is_connected:
+                raise SshConnectionFailed(
+                    f"the SSH connection died during the forward request ({exc})") from exc
+            if isinstance(exc, SSHException) and "forwarding request denied" in str(exc):
+                raise ForwardRefused(
+                    f"the remote refused to listen on port {self.strategy.remote_port}: "
+                    f"it is in use (e.g. by a live session), or forwarding is not "
+                    f"allowed there") from exc
+            raise
+        if guard.fired:            # the reply came, but the transport is closed now
+            try:
+                self._forward.__exit__(None, None, None)
+            except Exception as exc:
+                logger.debug("releasing the forward failed: %s", exc)
+            raise SshConnectionFailed(guard.reason)
+        return result
+
+    def __exit__(self, exc_type, exc, tb):
+        exiting = exc_type is not None and not issubclass(exc_type, Exception)
+        guard = TransportWatchdog(self.conn, REPLY_TIMEOUT, "the tunnel teardown")
+        try:
+            try:
+                suppressed = self._forward.__exit__(exc_type, exc, tb)
+            finally:
+                guard.cancel()
+        except Exception as err:
+            if exiting:            # never let a failed teardown stop an exit
+                logger.debug("tearing the tunnel down failed while exiting: %s", err)
+                return False
+            if guard.fired:
+                raise SshConnectionFailed(guard.reason) from err
+            raise
+        if guard.fired and not exiting:
+            raise SshConnectionFailed(guard.reason) from exc
+        return suppressed
+
+
+class PersistentTunnel:
+    def __init__(self,
+                 remote_host,
+                 remote_user,
+                 strategy,
+                 keep_alive_interval,
+                 keep_alive_count,
+                 gate_time=30,
+                 tunnel_check_every=DEFAULT_TUNNEL_CHECK_EVERY,
+                 tunnel_check_retries=DEFAULT_TUNNEL_CHECK_RETRIES):
+        self.remote_host = remote_host
+        self.remote_user = remote_user
+        self.strategy = strategy
+        self.keep_alive_interval = keep_alive_interval
+        self.keep_alive_count = keep_alive_count
+        self.gate_time = gate_time
+        self.tunnel_check_every = tunnel_check_every
+        self.tunnel_check_retries = tunnel_check_retries
+
+    def keep_alive_check(self, conn):
+        """Confirm the SSH transport is up WITHOUT running a remote command.
+
+        The previous implementation ran ``echo keep alive`` every tick — an
+        exec session on the remote, so sshd logged a
+        ``pam_unix(sshd:session): session opened/closed`` pair for every single
+        keep-alive, flooding the auth log. An SSH_MSG_IGNORE (``send_ignore``)
+        is a protocol no-op: no channel, no PAM session, no remote log entry.
+
+        Detection caveat: this is a cheap *liveness ping*, not a strong
+        dead-peer detector. ``send_ignore()`` only errors on a hard-dead socket;
+        on a black-holed/stalled link the write buffers and ``is_active()`` can
+        stay True until paramiko's read thread errors or TCP times out
+        (minutes). Prompt detection of a silently-dead tunnel is carried by the
+        layer-1 probe (``ReverseTunnelStrategy.check_health`` — a direct-tcpip
+        channel with a 2s timeout) which runs every
+        ``HealthMonitor.TUNNEL_CHECK_EVERY`` ticks, so worst-case end-to-end
+        detection is about ``TUNNEL_CHECK_EVERY * keep_alive_interval + 2s``."""
+        try:
+            transport = conn.transport
+            if transport is None or not transport.is_active():
+                return False
+            transport.send_ignore()
+        except Exception as e:
+            logger.warning("keep alive failed: %s", e)
+            return False
+        return True
+
+    def main_loop(self, conn):
+        monitor = HealthMonitor(self.tunnel_check_every)
+        while True:
+            ok = self.keep_alive_check(conn)
+            monitor.note_keepalive(ok)
+
+            if not ok:
+                logger.warning("keep-alive failure %d/%d",
+                               monitor.consecutive_failures, self.keep_alive_count)
+                if monitor.consecutive_failures >= self.keep_alive_count:
+                    raise SshConnectionFailed(
+                        f"{monitor.consecutive_failures} consecutive keep-alive failures")
+
+            if monitor.should_check_tunnel():
+                if not self.strategy.check_health(conn):
+                    raise TunnelCheckFailed
+
+            time.sleep(self.keep_alive_interval)
+
+    def _open_ssh_connection(self):
+        """Resolve SSH config and return an unopened Fabric Connection.
+
+        Honors ProxyJump/ProxyCommand via Fabric's ``gateway=`` and bounds the
+        TCP connect with ``CONNECT_TIMEOUT`` so a black-holed peer can never
+        wedge ``conn.open()`` (the outer loop must always get a chance to retry).
+        """
+        hostname, user, identity_files = get_connection_details(self.remote_host)
+        effective_user = self.remote_user if self.remote_user else user
+        gateway = get_proxy_gateway(self.remote_host)
+        logger.info("connecting to host: %s", self.remote_host)
+        logger.info("       resolved to: %s@%s", effective_user, hostname)
+        if gateway is not None:
+            logger.info("       via gateway: %s", gateway)
+        return Connection(
+            host=hostname,
+            user=effective_user,
+            gateway=gateway,
+            connect_kwargs=connect_kwargs_for(identity_files))
+
+    @staticmethod
+    def _close_gateway(conn):
+        """Close a ProxyJump gateway connection once its session is over.
+
+        Fabric's ``Connection.close()`` leaves ``conn.gateway`` open, and every
+        session builds a new gateway, so each reconnect would leak a socket and
+        a paramiko thread until the process hit its fd limit and could never
+        connect again. A ProxyCommand gateway is a string: nothing to close."""
+        gateway = getattr(conn, "gateway", None)
+        if gateway is None or isinstance(gateway, str):
+            return
+        try:
+            gateway.close()
+        except Exception as exc:
+            logger.debug("closing the gateway failed: %s", exc)
+
+    def _free_remote_port(self, conn):
+        """Reverse mode: on THIS session's connection, before the forward is
+        requested, kill a *stale* ssh session still holding the remote port.
+
+        Done at the start of every SSH session, not only at process start.
+        After a silent network drop the remote sshd keeps the dead session --
+        and its listener on the port -- until its own dead-peer detection
+        fires, which with ``ClientAliveInterval 0`` (the OpenSSH default) is
+        only the kernel's ~2 h TCP keepalive. Until then every reconnect's
+        forward request is refused. Only an sshd session whose connection
+        received nothing for ``STALE_AFTER_KEEPALIVES`` keep-alive intervals is
+        killed: a live holder -- e.g. another copy of this tool, which hears
+        from its client every interval -- is left alone, so two copies never
+        take turns killing each other; this one is refused and waits, with
+        backoff, as a standby. NOT done when the tunnel is only recreated
+        inside a live session (layer 1): there the holder may be this very
+        session. A few bounded remote commands per reconnect (one when the
+        port is free), never per tick. Failures are logged and non-fatal --
+        except a lost connection, which ends the session."""
+        if not self.strategy.needs_remote_cleanup():
+            return
+        try:
+            RemoteCleanup(
+                remote_port=self.strategy.remote_port,
+                stale_after=STALE_AFTER_KEEPALIVES * self.keep_alive_interval,
+            ).free_port(conn)
+        except SshConnectionFailed:
+            raise
+        except Exception as exc:
+            logger.warning("remote cleanup failed (continuing anyway): %s", exc)
+
+    def _serve_tunnel(self, conn):
+        """Open the tunnel and run the main loop; recover from TunnelCheckFailed
+        by recreating the tunnel context inside the same SSH connection.
+
+        After ``tunnel_check_retries`` consecutive failures *without a healthy
+        interval*, escalate to a full reconnect (raise SshConnectionFailed) so a
+        permanently-dead forward on an otherwise-healthy SSH connection can't
+        spin here forever. A run that lasted long enough to have passed at least
+        one tunnel check resets the counter — only a tight
+        recreate->fail->recreate spin escalates.
+
+        Each forward is a GuardedForward: its set-up and tear-down are bounded,
+        a dead link during either becomes SshConnectionFailed (a full
+        reconnect), and a forward is never recreated on a closed transport."""
+        failures = 0
+        healthy_run = (self.tunnel_check_every + 1) * self.keep_alive_interval
+        while True:
+            t0 = time.monotonic()
+            try:
+                with GuardedForward(conn, self.strategy):
+                    self.main_loop(conn)
+            except TunnelCheckFailed:
+                require_connection(conn, "after a failed tunnel check")
+                if time.monotonic() - t0 >= healthy_run:
+                    failures = 0          # recreated tunnel worked for a while
+                failures += 1
+                if failures >= self.tunnel_check_retries:
+                    raise SshConnectionFailed(
+                        f"{failures} consecutive tunnel-check failures; "
+                        f"escalating to a full reconnect")
+                logger.warning("tunnel check failed (%d/%d), recreating tunnel",
+                               failures, self.tunnel_check_retries)
+            time.sleep(TUNNEL_RECREATE_DELAY)
+
+    def _run_one_ssh_session(self, backoff):
+        """One full SSH-connection lifecycle. Returns only if an exception
+        propagates out (the outer loop handles retry + backoff).
+
+        The backoff is reset ONLY if the session stayed up past ``gate_time``
+        (cf. C autossh's AUTOSSH_GATETIME). Resetting on a bare successful auth
+        — which is what ``conn.open()`` proves — would let a connect-then-die
+        loop (e.g. auth succeeds but the forward immediately fails) pin the
+        backoff at its minimum and hammer the remote with a fresh login every
+        ~1s. Gating the reset on real uptime makes such a loop climb
+        1 -> 2 -> 4 -> ... -> 60s instead, while a genuinely healthy session
+        still resets to a snappy retry."""
+        conn = self._open_ssh_connection()
+        try:
+            with conn:
+                conn.open()
+                conn.transport.set_keepalive(self.keep_alive_interval)
+                self._free_remote_port(conn)
+                logger.info("setting up %s", self.strategy.describe())
+                start = time.monotonic()
+                try:
+                    self._serve_tunnel(conn)
+                finally:
+                    uptime = time.monotonic() - start
+                    if backoff.reset_if_session_outlived(uptime):
+                        logger.debug("session up %.0fs (>= gate %ds): backoff reset",
+                                     uptime, backoff.gate_time)
+                    else:
+                        logger.warning("session died after %.0fs (< gate %ds): "
+                                       "keeping backoff to avoid fast-flap",
+                                       uptime, backoff.gate_time)
+        finally:
+            self._close_gateway(conn)
+
+    def create_tunnel(self):
+        backoff = BackoffPolicy(gate_time=self.gate_time)
+        while True:
+            try:
+                self._run_one_ssh_session(backoff)
+            except SshConnectionFailed as exc:
+                logger.warning("SSH connection failed: %s", exc)
+            except ForwardRefused as exc:
+                # Expected while a live session (e.g. another copy of this
+                # tool, elsewhere) holds the remote port: wait as a standby,
+                # without a traceback every retry.
+                logger.warning("%s; retrying", exc)
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                logger.error("unexpected error: %s", exc, exc_info=True)
+
+            logger.info("waiting %ds before reconnecting...", backoff.current)
+            backoff.sleep_and_advance()
+
+
+# ---------------------------------------------------------------------------
+# Remote cleanup
+# ---------------------------------------------------------------------------
+
+class RemoteCleanup:
+    """
+    Reverse mode: before a session requests the forward, kill a *stale* ssh
+    session still holding the remote port -- typically this tool's own
+    previous session, dropped silently, which the remote keeps for ~2 h with
+    OpenSSH defaults. Runs over the caller's connection (``free_port(conn)``):
+    no second login, and ProxyJump is honoured.
+
+    A holder is killed only if it is an sshd process (``sshd``, or OpenSSH
+    >= 9.8's ``sshd-session``) whose SSH connection has received no data for
+    ``stale_after`` seconds, or is closing. A live session -- e.g. another copy
+    of this tool, which hears from its client every keep-alive interval --, an
+    sshd with no client connection at all (a daemon listening there) and any
+    non-ssh process are left alone; so is everything when the facts can't be
+    read. ``ss -p`` needs passwordless sudo on the remote (``sudo -n``: it
+    never prompts). The kill runs as the remote user, so it can only end that
+    user's own sessions. Every command never reads stdin and is bounded: by
+    invoke's ``timeout`` once running, and by a TransportWatchdog before that.
+    """
+    MAX_CLEANUP_ITERATIONS = 10
+    SSHD_NAMES = ("sshd", "sshd-session")
+    # users:(("sshd-session",pid=123,fd=4),...) -- the pid may also end the
+    # tuple, as in ("nc",pid=123)
+    _HOLDER_RE = re.compile(r'\("([^"]*)",pid=(\d+)[,)]')
+    _LASTRCV_RE = re.compile(r'\blastrcv:(\d+)')
+    # The client has gone (FIN received or sent): the session is ending.
+    CLOSING_STATES = ("CLOSE-WAIT", "LAST-ACK", "CLOSING", "FIN-WAIT-1", "FIN-WAIT-2")
+
+    def __init__(self, remote_port, stale_after):
+        self.remote_port = remote_port
+        self.stale_after = stale_after   # seconds
+
+    def _run(self, conn, cmd):
+        """Run ``cmd`` on the remote: quiet, never reading stdin, bounded.
+
+        invoke's ``timeout`` starts only once the command is running; opening
+        the channel and starting the command wait on the remote with no limit,
+        so a TransportWatchdog bounds the whole call. If it fires, the link is
+        dead: SshConnectionFailed, and the session reconnects."""
+        require_connection(conn, f"before `{cmd}`")
+        guard = TransportWatchdog(conn, REMOTE_COMMAND_TIMEOUT + REPLY_TIMEOUT, f"`{cmd}`")
+        try:
+            try:
+                return conn.run(cmd, warn=True, hide=True, in_stream=False,
+                                timeout=REMOTE_COMMAND_TIMEOUT)
+            finally:
+                guard.cancel()
+        except Exception as exc:
+            if guard.fired:
+                raise SshConnectionFailed(guard.reason) from exc
+            raise
+
+    @staticmethod
+    def _why(result):
+        return (result.stderr or "").strip() or f"exit {result.return_code}"
+
+    def port_holders(self, conn):
+        """[(process name, pid)] of everything listening on the remote port."""
+        result = self._run(conn, f"sudo -n ss -tlnp '( sport = :{self.remote_port} )'")
+        if result.failed:
+            logger.warning("cannot list the holders of port %s on the remote: %s",
+                           self.remote_port, self._why(result))
+            return []
+        holders, unnamed = set(), False
+        for line in result.stdout.splitlines():
+            if line.startswith("LISTEN"):
+                found = self._HOLDER_RE.findall(line)
+                holders.update(found)
+                unnamed = unnamed or not found
+        if unnamed and not holders:
+            # sshd marks its session processes non-dumpable, so naming them
+            # takes CAP_SYS_PTRACE -- which root lacks in e.g. a container.
+            logger.warning("port %s is in use on the remote, but ss names no "
+                           "process for it (root without CAP_SYS_PTRACE?): "
+                           "cannot tell whether it is stale; leaving it",
+                           self.remote_port)
+        return sorted(holders, key=lambda h: (int(h[1]), h[0]))
+
+    def idle_ms(self, conn, pids):
+        """{pid: ms since that sshd process's SSH connection last received
+        data}, from ``ss -tnpi``; None if it can't be read. A closing
+        connection counts as infinitely idle; with several connections the
+        most recent activity wins.
+
+        Each socket line is followed by a tab-indented info line, whose
+        ``lastrcv`` is omitted when it is 0. A session's SSH connection is any
+        of its sockets that carries no forwarded traffic: skipped are sockets
+        accepted on the forwarded port (local port == it) and probes to it
+        (peer == loopback:port) -- guest traffic, which can go on even on a
+        dead session. A pid with no SSH connection is absent from the result:
+        it is connected to no client (e.g. a daemon), so it can't be judged."""
+        result = self._run(conn, "sudo -n ss -tnpi")
+        if result.failed:
+            logger.warning("cannot read the remote's ssh connections: %s",
+                           self._why(result))
+            return None
+        wanted = set(pids)
+        idle, current, state = {}, set(), None
+
+        def note(pid_set, ms):
+            for pid in pid_set:
+                idle[pid] = min(idle.get(pid, ms), ms)
+
+        for line in result.stdout.splitlines():
+            if line[:1] in ("\t", " "):          # info line of the socket above
+                if current and state == "ESTAB":
+                    m = self._LASTRCV_RE.search(line)
+                    note(current, int(m.group(1)) if m else 0)
+                current = set()
+                continue
+            current, state = set(), None
+            fields = line.split()
+            if len(fields) < 5 or fields[0] not in ("ESTAB",) + self.CLOSING_STATES:
+                continue
+            if self._carries_forwarded_traffic(fields[3], fields[4]):
+                continue
+            state = fields[0]
+            current = {pid for _, pid in self._HOLDER_RE.findall(line)} & wanted
+            if state != "ESTAB":
+                note(current, float("inf"))
+        return idle
+
+    def _carries_forwarded_traffic(self, local, peer):
+        """True for a socket accepted on the forwarded port, or a connection
+        to it over loopback (a probe through the tunnel)."""
+        port = str(self.remote_port)
+        if local.rsplit(":", 1)[-1] == port:
+            return True
+        host, _, peer_port = peer.rpartition(":")
+        return peer_port == port and self._is_loopback(host)
+
+    @staticmethod
+    def _is_loopback(host):
+        host = host.strip("[]").split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        mapped = getattr(ip, "ipv4_mapped", None)
+        return ip.is_loopback or bool(mapped and mapped.is_loopback)
+
+    def stale_holders(self, conn):
+        """Pids of the sshd sessions holding the port that are stale."""
+        holders = self.port_holders(conn)
+        if not holders:
+            return []
+        logger.info("found processes bound to port %s: %s", self.remote_port,
+                    ", ".join(f"{name}[{pid}]" for name, pid in holders))
+        others = [f"{n}[{p}]" for n, p in holders if n not in self.SSHD_NAMES]
+        if others:
+            logger.warning("port %s is held by %s, not an ssh session: leaving "
+                           "it alone", self.remote_port, ", ".join(others))
+        sshd = [p for n, p in holders if n in self.SSHD_NAMES]
+        if not sshd:
+            return []
+        idle = self.idle_ms(conn, sshd)
+        if idle is None:
+            return []                            # can't tell: never kill blind
+        unconnected = [p for p in sshd if p not in idle]
+        if unconnected:
+            logger.warning("port %s is held by sshd %s with no client connection "
+                           "(a daemon?): leaving it alone", self.remote_port,
+                           ", ".join(unconnected))
+        limit = self.stale_after * 1000
+        stale = [p for p in sshd if p in idle and idle[p] >= limit]
+        live = [p for p in sshd if p in idle and idle[p] < limit]
+        if live:
+            logger.warning("port %s is held by a live ssh session %s (data within "
+                           "%ss): leaving it alone; this copy's forward will be "
+                           "refused until it goes", self.remote_port,
+                           ", ".join(live), self.stale_after)
+        return stale
+
+    def kill_remote_process(self, conn, pids):
+        result = self._run(conn, "kill -9 " + " ".join(sorted(set(pids), key=int)))
+        if result.failed:
+            logger.warning("kill %s on the remote failed: %s",
+                           " ".join(pids), self._why(result))
+
+    def free_port(self, conn):
+        """Kill the stale ssh sessions holding ``remote_port``, over ``conn``.
+        Stops as soon as a kill changes nothing. Returns the kill rounds."""
+        rounds, previous = 0, None
+        while (pids := self.stale_holders(conn)):
+            if set(pids) == previous:
+                logger.warning("killing %s did not free port %s; giving up",
+                               ", ".join(pids), self.remote_port)
+                break
+            previous = set(pids)
+            logger.info("killing stale ssh session(s) holding port %s: %s",
+                        self.remote_port, ", ".join(pids))
+            self.kill_remote_process(conn, pids)
+            time.sleep(1)
+            rounds += 1
+            if rounds >= self.MAX_CLEANUP_ITERATIONS:
+                logger.warning("reached max cleanup iterations (%d), giving up",
+                               self.MAX_CLEANUP_ITERATIONS)
+                break
+        if rounds:
+            logger.info("freed port %s on the remote after %d kill round(s)",
+                        self.remote_port, rounds)
+        return rounds
+
+
+# ---------------------------------------------------------------------------
+# One copy per tunnel
+# ---------------------------------------------------------------------------
+
+def acquire_instance_lock(mode, remote_host, local_port, remote_port, lock_dir=None):
+    """Refuse to run a second copy of the same tunnel on this host.
+
+    Takes an exclusive, non-blocking ``flock`` on a per-tunnel file in
+    ``LOCK_DIR`` and returns the open file: keep a reference for the life of
+    the process (the kernel drops the lock when the process exits, however it
+    exits). Raises SystemExit naming the holder's pid if another copy holds
+    it. Where locking is unavailable (e.g. an NFS home without lock support)
+    it logs a warning and returns None: run unguarded rather than not at all.
+    The file name carries this host's name, so a home shared over NFS by
+    many hosts still means one copy per host; copies on different hosts are
+    kept apart by the remote cleanup, which never kills a live session."""
+    lock_dir = os.path.expanduser(lock_dir or LOCK_DIR)
+    name = re.sub(r"[^A-Za-z0-9._-]", "_",
+                  f"{socket.gethostname()}-{mode}-{remote_host}-"
+                  f"{local_port}-{remote_port}") + ".lock"
+    path = os.path.join(lock_dir, name)
+    try:
+        os.makedirs(lock_dir, exist_ok=True)
+        fobj = open(path, "a+")
+    except OSError as exc:
+        logger.warning("cannot open the instance lock %s (%s); running without "
+                       "the duplicate guard", path, exc)
+        return None
+    try:
+        fcntl.flock(fobj, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fobj.seek(0)
+        holder = fobj.read().strip() or "?"
+        fobj.close()
+        raise SystemExit(f"autossh: this tunnel is already running "
+                         f"(pid {holder}, lock {path})")
+    except OSError as exc:
+        fobj.close()
+        logger.warning("cannot lock %s (%s); running without the duplicate "
+                       "guard", path, exc)
+        return None
+    fobj.seek(0)
+    fobj.truncate()
+    fobj.write(f"{os.getpid()}\n")
+    fobj.flush()
+    return fobj
+
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+
+def setup_logging():
+    """Configure logging to both stderr (INFO+) and a log file (DEBUG+)."""
+    log_format = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    log_date_format = "%Y-%m-%d %H:%M:%S"
+
+    console_handler = logging.StreamHandler(sys.stderr)
+    console_handler.setLevel(logging.INFO)
+    console_handler.setFormatter(logging.Formatter(log_format, datefmt=log_date_format))
+
+    log_dir = os.path.expanduser("~/.local/log")
+    os.makedirs(log_dir, exist_ok=True)
+    log_file = os.path.join(log_dir, "autossh.log")
+    file_handler = logging.FileHandler(log_file)
+    file_handler.setLevel(logging.DEBUG)
+    file_handler.setFormatter(logging.Formatter(log_format, datefmt=log_date_format))
+
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG)
+    root.handlers.clear()
+    root.addHandler(console_handler)
+    root.addHandler(file_handler)
+
+
+# ---------------------------------------------------------------------------
+# Version
+# ---------------------------------------------------------------------------
+
+def _git(args, cwd):
+    """Run a git command anchored at `cwd`; return stripped stdout or None.
+
+    Never raises: a missing git binary, a non-repo directory, or a non-zero
+    exit all collapse to None so version resolution can fall back cleanly.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", cwd, *args],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip()
+
+
+def _file_sha256(path, length=12):
+    """Short sha256 of a file's current on-disk contents (or 'unknown')."""
+    try:
+        with open(path, "rb") as fobj:
+            digest = hashlib.sha256(fobj.read()).hexdigest()
+    except OSError:
+        return "unknown"
+    return digest[:length]
+
+
+def _resolve_version():
+    """Derive a version *token* (no program name) from git state.
+
+    The git lookup is anchored to the directory of __file__ (NOT the cwd), so a
+    deployed copy run from elsewhere resolves its own repo or falls back to a
+    checksum — running it from $HOME won't accidentally describe some unrelated
+    repo. "dirty" is FILE-level (is autossh.py itself modified?), the honest
+    signal for a single-file tool, rather than repo-level.
+
+    Precedence — tag/describe -> commit hash -> file checksum:
+        v0.1                                  # clean, sitting on a tag
+        v0.1-368-g70438e1                     # clean, past the tag
+        v0.1-368-g70438e1-dirty (sha256:..)   # local edits to this file
+        sha256:cb724366774d                   # copied out of any repo / no git
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    script = os.path.abspath(__file__)
+
+    describe = _git(["describe", "--tags", "--always"], here)
+    if not describe:
+        # No git / not a repo / copied out standalone: checksum is all we have.
+        return f"sha256:{_file_sha256(script)}"
+
+    # File-level dirty: is THIS file modified in the working tree?
+    if _git(["status", "--porcelain", "--", script], here):
+        return f"{describe}-dirty (sha256:{_file_sha256(script)})"
+    return describe
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def _positive_int(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, not {value}")
+    return value
+
+
+def parse_cli_args():
+    version = _resolve_version()
+    parser = argparse.ArgumentParser(
+        description="create a persistent SSH tunnel (reverse or forward) and keep it alive.",
+        epilog=(
+            "examples:\n"
+            "  reverse tunnel (default):\n"
+            "    python autossh.py -H my.server.org -u alice -l 22 -r 12345 -i 5 -c 3\n"
+            "    equivalent ssh command:\n"
+            "      ssh -N -R 12345:localhost:22 alice@my.server.org\n"
+            "\n"
+            "  forward tunnel:\n"
+            "    python autossh.py -m forward -H my.server.org -u alice -l 8080 -r 80\n"
+            "    equivalent ssh command:\n"
+            "      ssh -N -L 8080:localhost:80 alice@my.server.org\n"
+            "\n"
+            f"version: {version}"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("-V", "--version", action="version",
+                        version=f"autossh {version}")
+    parser.add_argument("-H", "--remote-host", required=True,
+                        help="remote server hostname or IP")
+    parser.add_argument("-u", "--remote-user", default=None,
+                        help="remote SSH username (default: from SSH config)")
+    parser.add_argument("-m", "--mode", choices=["reverse", "forward"], default="reverse",
+                        help="tunnel direction: reverse (-R) or forward (-L) (default: %(default)s)")
+    parser.add_argument("-l", "--local-port", type=int, required=True,
+                        help="local port (in reverse mode: forward target; in forward mode: listener)")
+    parser.add_argument("-r", "--remote-port", type=int, required=True,
+                        help="remote port (in reverse mode: listener; in forward mode: forward target)")
+    parser.add_argument("-i", "--keep-alive-interval", type=_positive_int, default=10,
+                        help="seconds between keep-alive pings (default: %(default)s); "
+                             "copies of one tunnel should use the same value, since a "
+                             "holder silent for 3 intervals counts as stale")
+    parser.add_argument("-c", "--keep-alive-count", type=int, default=3,
+                        help="consecutive failed pings before reconnecting (default: %(default)s)")
+    parser.add_argument("-g", "--gate-time", type=int, default=30,
+                        help="min seconds a session must stay up before the "
+                             "reconnect backoff resets to 1 (anti fast-flap; "
+                             "default: %(default)s)")
+    parser.add_argument("--tunnel-check-interval", type=int, default=None,
+                        help="seconds between end-to-end tunnel checks "
+                             f"(default: every {DEFAULT_TUNNEL_CHECK_EVERY} "
+                             f"keep-alive ticks)")
+    parser.add_argument("--tunnel-check-retries", type=int,
+                        default=DEFAULT_TUNNEL_CHECK_RETRIES,
+                        help="consecutive tunnel-check failures before escalating "
+                             "to a full reconnect (default: %(default)s)")
+    parser.add_argument("--probe-timeout", type=int, default=PROBE_TIMEOUT,
+                        help="timeout (s) for the tunnel-check probe "
+                             "(default: %(default)s)")
+    return parser.parse_args()
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    setup_logging()
+    install_signal_handlers()
+
+    args = parse_cli_args()
+    strategy = make_strategy(args.mode, args.local_port, args.remote_port,
+                             probe_timeout=args.probe_timeout)
+    # Reverse mode frees the remote port of a stale session at the start of
+    # every SSH session (PersistentTunnel._free_remote_port), the first too.
+    lock = acquire_instance_lock(args.mode, args.remote_host,  # noqa: F841
+                                 args.local_port, args.remote_port)  # held until exit
+
+    if args.tunnel_check_interval is not None:
+        tunnel_check_every = max(1, round(args.tunnel_check_interval / args.keep_alive_interval))
+    else:
+        tunnel_check_every = DEFAULT_TUNNEL_CHECK_EVERY
+
+    tunnel = PersistentTunnel(
+        remote_host=args.remote_host,
+        remote_user=args.remote_user,
+        strategy=strategy,
+        keep_alive_interval=args.keep_alive_interval,
+        keep_alive_count=args.keep_alive_count,
+        gate_time=args.gate_time,
+        tunnel_check_every=tunnel_check_every,
+        tunnel_check_retries=args.tunnel_check_retries)
+
+    try:
+        tunnel.create_tunnel()
+    except KeyboardInterrupt:
+        logger.info("keyboard interrupt received, exiting")
+
+
+if __name__ == '__main__':
+    main()
