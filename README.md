@@ -22,8 +22,10 @@ with exponential backoff.
    as a standby. Done on every (re)connect.
 5. Establishes the port-forward. Reverse: traffic arriving at `<remote_port>`
    on the remote host is forwarded to `<local_port>` on the local machine.
-   While the local service is down (e.g. restarting), each such connection is
-   closed, but the tunnel itself stays up.
+   Forward: traffic arriving at `<local_port>` here is forwarded to
+   `<remote_port>` on the remote host. In both directions a connection whose
+   other end is down (a restarting local service, a stopped remote target)
+   is closed on its own — the tunnel itself stays up.
 6. Sends a periodic transport-level keep-alive (an `SSH_MSG_IGNORE` — no remote
    command, so it never opens a PAM session on the remote) to keep the link
    warm and surface a dead connection.
