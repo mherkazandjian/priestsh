@@ -463,7 +463,7 @@ def reverse_forward(conn, remote_port, local_port, local_host="localhost"):
             threading.Thread(target=connect, args=(channel,), daemon=True,
                              name="priestsh-forward-connect").start()
         except Exception as exc:
-            logger.warning("cannot handle a forwarded connection: %s", exc)
+            connect_failed.warn(f"cannot handle a forwarded connection: {exc}")
 
     transport.request_port_forward(address="localhost", port=remote_port,
                                    handler=handler)
@@ -790,7 +790,7 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
                                      name="priestsh-forward-serve").start()
                 except Exception as exc:
                     client.close()
-                    logger.warning("cannot handle a forwarded connection: %s", exc)
+                    serve_failed.warn(f"cannot handle a forwarded connection: {exc}")
         finally:
             listener.close()
 
