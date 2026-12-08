@@ -14,18 +14,35 @@ each with the measurement that showed it:
   (integration test). Every client now gets a worker thread, and a failed open closes just that client,
   with one warning per `UNREACHABLE_WARN_EVERY`: what `ssh -L` does with a dead target.
 - That inline open ran with paramiko's default channel timeout (`Transport.channel_timeout`, 1 h), so one
-  stalled peer blocked every new connection behind it. The open now has `REMOTE_OPEN_TIMEOUT`.
+  stalled peer blocked every new connection behind it. The open now happens in a worker thread per client,
+  and it is deliberately left without a client-facing deadline: `ssh -L` waits for the open too, and a
+  bound drops a connection a busy link would have served — while paramiko sends no CLOSE for an abandoned
+  open, so the abandoned channel stays open on the remote for the life of the session.
 - Teardown stopped its relays one at a time and joined each, an idle one noticing within its 1 s `select`
   timeout: with 32 idle connections SIGTERM took ~10 s, overrunning `REPLY_TIMEOUT`, so the watchdog
   closed the transport and a layer-1 recreate became a layer-2 reconnect. All relays are stopped first and
-  then joined: ~1 s.
+  then joined: ~1 s. A join is bounded (`RELAY_STOP_TIMEOUT`) and the sockets of any relay still up are
+  shut: fabric's `Tunnel` relays with a blocking `sendall`, and a client that stopped reading leaves the
+  relay asleep there, where neither the stop flag nor the transport watchdog reaches it.
+- Every finished relay stayed in the list holding its channel, sockets and buffers (~10 KB measured), and
+  the health check opens one every few seconds: tens of MB a day. Finished relays are dropped as new ones
+  arrive.
+- The preflight bind that fails fast on a taken port did not set `SO_REUSEADDR`, so it also failed against
+  a TIME-WAIT socket left by the forward's own teardown — turning a layer-1 recreate into a full reconnect
+  for the ~60 s the kernel keeps the socket.
+
+Verified: 162 unit tests, 58 mutants with 0 survivors, and the Docker integration suite 12/12.
 - `listen(1)` (a burst overflows the backlog) and a 10 ms busy-poll accept loop are now a real backlog and
   a `select` with a timeout.
 - Writing it turned up a bug of its own: the accept loop called `accept()` whatever `select` had reported,
   so on a timed-out select -- an idle forward -- it slept forever and the teardown's join never returned.
   The listener is non-blocking now; the integration test found it, the unit test pins it.
 
-Verified: 151 unit tests, 46 mutants with 0 survivors, and the Docker integration suite 12/12.
+A review of the branch (13 findings, each with a repro) then found four more things in this code and in
+`reverse_forward`: the unbounded relay join above, the relay list above, the preflight bind above, and the
+client-facing open deadline. All four are fixed here; the review's other findings are the accept loop's
+errno handling, relays the OS refuses to start, and warnings logged for connections the teardown itself
+closed.
 
 Once both modes are native, fabric is used only for `Connection` and `Tunnel`. Consider plain paramiko:
 fabric's `@opens` silently logs in again on a closed transport, which is why `require_connection` exists.

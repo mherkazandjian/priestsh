@@ -95,6 +95,23 @@ python priestsh.py --version
 
 Logs are written to `~/.local/log/priestsh.log` (DEBUG) and stderr (INFO).
 
+### Upgrading from `autossh.py`
+
+The tool was renamed, and with it the paths it writes to:
+
+| | before | now |
+|---|---|---|
+| script | `autossh.py` | `priestsh.py` |
+| lock dir | `~/.local/state/autossh/` | `~/.local/state/priestsh/` |
+| log file | `~/.local/log/autossh.log` | `~/.local/log/priestsh.log` |
+
+Stop and disable the old unit before starting the new one: the lock is named per
+tunnel, so two copies of the *same* tunnel exclude each other only while they run
+the same code. In reverse mode a mismatched pair is harmless (the second waits as
+a standby), but in forward mode the second copy cannot bind the port and retries
+on its backoff. The old lock dir and log can be deleted once nothing writes them;
+anything tailing `autossh.log` must be pointed at the new file.
+
 ## Running tests
 
 ### Unit tests

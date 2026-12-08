@@ -5,6 +5,7 @@ import sys
 import time
 import socket
 import signal
+import errno
 import logging
 import threading
 from io import StringIO
@@ -366,6 +367,34 @@ class TestForwardStrategyPreflightBind:
                 strategy.open(MagicMock())
         finally:
             holder.close()
+
+    def test_the_preflight_binds_over_a_leftover_time_wait_socket(self):
+        # The forward's own teardown leaves a socket in TIME-WAIT on its port
+        # every time it closes a live client, and the kernel keeps that socket
+        # for ~60 s. A preflight that binds without SO_REUSEADDR -- unlike the
+        # listener it is checking for -- fails there, and a failed preflight is
+        # not a layer-1 recreate but a full reconnect on a growing backoff: an
+        # outage for the life of the socket instead of a reopened forward.
+        import socket as _socket
+        holder = _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM)
+        holder.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        holder.bind(("127.0.0.1", 0))
+        port = holder.getsockname()[1]
+        holder.listen(1)
+        client = _socket.create_connection(("127.0.0.1", port), timeout=5)
+        served, _ = holder.accept()
+        served.close()             # we close first ...
+        time.sleep(0.2)            # ... and it is acked ...
+        client.close()             # ... so the client's FIN puts it in TIME-WAIT
+        holder.close()
+        try:
+            strategy = ForwardTunnelStrategy(local_port=port, remote_port=80)
+            conn = MagicMock()
+            with patch("priestsh.local_forward") as forward:
+                strategy.open(conn)   # must not raise
+            forward.assert_called_once()
+        finally:
+            client.close()
 
     def test_open_uses_local_forward_when_port_is_free(self):
         # Find an actually-free port, then immediately use it.
@@ -1252,7 +1281,8 @@ class TestLocalForward:
         cm.__exit__(None, None, None)
         assert not _listens(port)
         probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        probe.bind(("127.0.0.1", port))       # EADDRINUSE if it outlived us
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("127.0.0.1", port))       # EADDRINUSE if a listener outlived us
         probe.close()
 
     def test_a_connection_is_relayed_to_the_remote_target(self):
@@ -1268,7 +1298,11 @@ class TestLocalForward:
         assert kind == "direct-tcpip"
         assert dest == ("localhost", 8000)
         assert src[0] == "127.0.0.1"           # the client's own address
-        assert timeout == priestsh.REMOTE_OPEN_TIMEOUT
+        # No client-facing deadline on the open: it runs in its own thread, and a
+        # bound drops connections a busy link would have served -- while paramiko
+        # sends no CLOSE for an abandoned one, leaving the channel open on the
+        # remote. paramiko's own channel_timeout still bounds the wait.
+        assert timeout is None
 
     def test_a_refused_remote_target_closes_only_that_connection(self, caplog):
         port = _refusing_port()
@@ -1358,6 +1392,310 @@ class TestLocalForward:
         gate.set()
         assert stuck.recv(16) == b"", "a relay was started after the teardown"
         server.close()
+
+    def test_a_client_arriving_after_an_idle_poll_is_served(self):
+        # The listener is non-blocking, so an idle accept loop wakes from select()
+        # every ACCEPT_POLL second with nothing to accept. Reading that as "the
+        # listener went away" would end the loop and stop the forward for good.
+        server = _EchoServer()
+        port = _refusing_port()
+        with patch("priestsh.ACCEPT_POLL", 0.05):
+            _, cm = self._open(port, target=("127.0.0.1", server.port))
+            try:
+                time.sleep(0.5)                # ~10 idle polls
+                assert _listens(port), "the accept loop ended on an idle poll"
+                client = self._client(port)
+                client.sendall(b"ping")
+                assert client.recv(10) == b"ping", "the client was never served"
+                client.close()
+            finally:
+                cm.__exit__(None, None, None)
+        server.close()
+
+    def test_teardown_does_not_wait_for_the_accept_poll(self):
+        # The accept loop waits in select(), which a teardown cannot interrupt:
+        # it is woken by a byte on a socketpair. Without it every teardown pays a
+        # full poll -- and with a slow recreate cadence, more than one.
+        port = _refusing_port()
+        conn = MagicMock()
+        conn.transport = _FakeTransport()
+        with patch("priestsh.ACCEPT_POLL", 30):
+            cm = priestsh.local_forward(conn, port, 8000)
+            cm.__enter__()
+            t0 = time.monotonic()
+            cm.__exit__(None, None, None)
+        took = time.monotonic() - t0
+        assert took < 1, f"the teardown waited {took:.1f}s for the accept poll"
+
+    def test_the_next_warning_counts_the_quiet_ones(self, caplog):
+        # The warning is rate limited, so without the counter an operator watching
+        # a flapping target sees one line an hour and no idea how much failed.
+        port = _refusing_port()
+
+        def warnings():
+            return [r.getMessage() for r in caplog.records
+                    if "cannot reach the remote" in r.getMessage()]
+
+        with patch("priestsh.UNREACHABLE_WARN_EVERY", 0.5), \
+                caplog.at_level(logging.WARNING, logger="priestsh"):
+            _, cm = self._open(port, refuse=True)
+            try:
+                for _ in range(3):
+                    client = self._client(port)
+                    assert client.recv(1) == b""
+                    client.close()
+                time.sleep(0.6)                # let the rate limiter open again
+                client = self._client(port)
+                assert client.recv(1) == b""
+                client.close()
+                assert _wait_for(lambda: len(warnings()) == 2), warnings()
+            finally:
+                cm.__exit__(None, None, None)
+        assert "2 more since the last warning" in warnings()[1], warnings()
+
+    def test_a_connection_failing_as_the_forward_closes_is_not_a_warning(self, caplog):
+        # A recreate closes connections that are mid-open. That is the recreate
+        # talking, not a target that went down, and the log must not say so.
+        server = _EchoServer()
+        gate = threading.Event()
+        port = _refusing_port()
+        transport, cm = self._open(port, target=("127.0.0.1", server.port),
+                                   slow_first=True)
+        transport.gate = gate
+        client = self._client(port)
+        assert _wait_for(lambda: transport.calls)
+        cm.__exit__(None, None, None)
+        gate.set()
+        with caplog.at_level(logging.WARNING, logger="priestsh"):
+            time.sleep(0.2)
+            assert not [r for r in caplog.records
+                        if "cannot reach the remote" in r.getMessage()], caplog.text
+        client.close()
+        server.close()
+
+
+class TestRelayLifecycle:
+    """The relays a forward owns: one per forwarded connection, started by a
+    worker, stopped by the teardown. Their three failure modes are the ones that
+    outlive the forward itself -- a relay that will not stop, a list that keeps
+    every relay that ever was, and a thread the OS refuses to start."""
+
+    class _StuckRelay:
+        """A relay asleep in a blocking send to a client that stopped reading.
+
+        fabric's Tunnel relays with ``sendall``, and no stop flag reaches it from
+        there: only closing the socket ends it, which is what the teardown does
+        after its first bounded join. The peer end stays open, so the recv really
+        does block instead of seeing EOF.
+        """
+
+        def __init__(self):
+            self.finished = threading.Event()
+            self.sock, self.peer = socket.socketpair()
+            self.channel = MagicMock()
+            self.thread = threading.Thread(target=self._run, daemon=True)
+
+        def _run(self):
+            try:
+                while not self.finished.is_set():
+                    self.sock.recv(1)          # blocks until the socket is shut
+            except OSError:
+                pass
+
+        def start(self):
+            self.thread.start()
+
+        def join(self, timeout=None):
+            self.thread.join(timeout)
+
+        def is_alive(self):
+            return self.thread.is_alive()
+
+        def close(self):
+            self.peer.close()
+            self.sock.close()
+
+    def test_a_relay_that_will_not_stop_does_not_hold_up_the_teardown(self, caplog):
+        stuck = self._StuckRelay()
+        stuck.start()
+        idle = self._StuckRelay()
+        idle.finished.set()
+        idle.start()
+        idle.join(2)
+        t0 = time.monotonic()
+        with caplog.at_level(logging.WARNING, logger="priestsh"):
+            priestsh._stop_relays([idle, stuck])
+        took = time.monotonic() - t0
+        assert not stuck.is_alive(), "the stuck relay was left running"
+        assert took < 2 * priestsh.RELAY_STOP_TIMEOUT + 2, f"took {took:.1f}s"
+        assert "did not stop" in caplog.text, caplog.text
+        stuck.close()
+        idle.close()
+
+    def test_finished_relays_are_dropped(self):
+        # The health check opens one relay every few seconds, and a finished
+        # Tunnel holds its channel, both sockets and its buffers (~10 KB measured):
+        # an idle healthy forward would otherwise grow by tens of MB a day.
+        relays = []
+        for _ in range(5):
+            channel, sock = socket.socketpair()
+            relay = priestsh._add_relay(relays, channel, sock)
+            relay.finished.set()
+            assert _wait_for(lambda: not relay.is_alive())
+        channel, sock = socket.socketpair()
+        priestsh._add_relay(relays, channel, sock)
+        assert len(relays) == 1, f"{len(relays)} relays kept after 5 finished"
+        channel.close()
+        sock.close()
+
+    def test_a_relay_the_os_will_not_start_does_not_break_the_teardown(self, caplog):
+        # "cannot start new thread" is what a connection flood gets instead of a
+        # relay. Appending the unstarted Thread would make the teardown raise
+        # RuntimeError("cannot join thread before it is started") in place of the
+        # error it was handling -- and would skip every relay after it.
+        server = _EchoServer()
+        port = _refusing_port()
+        conn = MagicMock()
+        conn.transport = _FakeTransport(target=("127.0.0.1", server.port))
+        with patch.object(priestsh.Tunnel, "start",
+                          side_effect=RuntimeError("cannot start new thread")), \
+                caplog.at_level(logging.WARNING, logger="priestsh"):
+            cm = priestsh.local_forward(conn, port, 8000)
+            cm.__enter__()
+            try:
+                client = socket.create_connection(("127.0.0.1", port), timeout=5)
+                client.settimeout(5)
+                assert client.recv(16) == b"", "the client was left hanging"
+                client.close()
+                assert _listens(port), "the listener stopped accepting"
+            finally:
+                cm.__exit__(None, None, None)   # must not raise
+        assert "cannot start new thread" in caplog.text, caplog.text
+        server.close()
+
+
+class _FlakyListener(socket.socket):
+    """A listener whose first ``accept()`` calls fail with ``code``.
+
+    The failures are simulated -- nothing is actually reset -- so the pending
+    connections stay queued and the loop can be seen serving them afterwards.
+    """
+
+    def __init__(self, *args, code=errno.ECONNABORTED, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.code = code
+        self.failures = 0
+
+    def accept(self):
+        if self.failures < 1:
+            self.failures += 1
+            raise OSError(self.code, os.strerror(self.code))
+        return super().accept()
+
+
+class _FlakySocketModule:
+    """The ``socket`` module as ``priestsh`` sees it, handing out one listener
+    class instead of plain sockets. Everything else is passed through, and every
+    socket it makes is recorded so a test can look at what was left behind."""
+
+    def __init__(self, listener_class, **kwargs):
+        self.listener_class = listener_class
+        self.kwargs = kwargs
+        self.made = []
+
+    def __getattr__(self, name):
+        return getattr(socket, name)
+
+    def socket(self, *args, **kwargs):
+        kwargs.update(self.kwargs)
+        made = self.listener_class(*args, **kwargs)
+        self.made.append(made)
+        return made
+
+
+class TestAcceptLoopResilience:
+    """An ``accept()`` error is not always "the listener went away": Linux
+    documents a set of errnos to treat like EAGAIN, and a process that runs out
+    of file descriptors -- a couple of fds per relay -- recovers on its own. The
+    accept loop owns the listener, so ending it there stops the forward until the
+    next tunnel check, at most ``tunnel_check_every`` intervals later."""
+
+    @staticmethod
+    def _client(port):
+        client = socket.create_connection(("127.0.0.1", port), timeout=5)
+        client.settimeout(3)
+        return client
+
+    def _served(self, port, errors, code, caplog=None):
+        """Connect through the failing accepts, then check a later one is served."""
+        server = _EchoServer()
+        conn = MagicMock()
+        conn.transport = _FakeTransport(target=("127.0.0.1", server.port))
+        module = _FlakySocketModule(_FlakyListener, code=code)
+        with patch("priestsh.socket", module):
+            cm = priestsh.local_forward(conn, port, 8000)
+            cm.__enter__()
+            try:
+                for _ in range(errors):     # each of these fails to be accepted
+                    self._client(port).close()
+                client = self._client(port)
+                client.sendall(b"ping")
+                try:
+                    assert client.recv(10) == b"ping", "the forward stopped accepting"
+                except OSError as exc:
+                    pytest.fail(f"the forward stopped accepting: {exc!r}")
+                finally:
+                    client.close()
+            finally:
+                cm.__exit__(None, None, None)
+        server.close()
+
+    def test_a_transient_accept_error_does_not_end_the_accept_loop(self):
+        # ECONNABORTED and friends are about the connection, not the listener.
+        self._served(_refusing_port(), errors=1, code=errno.ECONNABORTED)
+
+    def test_running_out_of_file_descriptors_does_not_end_the_accept_loop(self, caplog):
+        # EMFILE clears as soon as a relay finishes; the loop must back off and
+        # say so once, not close the forward in silence.
+        port = _refusing_port()
+        server = _EchoServer()
+        conn = MagicMock()
+        conn.transport = _FakeTransport(target=("127.0.0.1", server.port))
+        with caplog.at_level(logging.WARNING, logger="priestsh"), \
+                patch("priestsh.socket", _FlakySocketModule(_FlakyListener,
+                                                            code=errno.EMFILE)):
+            cm = priestsh.local_forward(conn, port, 8000)
+            cm.__enter__()
+            try:
+                self._client(port).close()
+                client = self._client(port)
+                client.sendall(b"ping")
+                assert client.recv(10) == b"ping", "the forward stopped accepting"
+                client.close()
+            finally:
+                cm.__exit__(None, None, None)
+        server.close()
+        warnings = [r.getMessage() for r in caplog.records
+                    if "file descriptors" in r.getMessage()]
+        assert len(warnings) == 1, warnings
+
+    def test_a_set_up_that_fails_leaves_nothing_bound(self):
+        # A half-open forward is worse than none: the port stays bound with the
+        # wake socketpair held open, and the caller has no forward to tear down.
+        class UnlistenableListener(_FlakyListener):
+            def listen(self, *args):
+                raise OSError(errno.EACCES, "Permission denied")
+
+        port = _refusing_port()
+        conn = MagicMock()
+        conn.transport = _FakeTransport()
+        module = _FlakySocketModule(UnlistenableListener)
+        with pytest.raises(OSError), patch("priestsh.socket", module):
+            cm = priestsh.local_forward(conn, port, 8000)
+            cm.__enter__()
+        for made in module.made:
+            assert made.fileno() == -1, f"a socket outlived the failed set-up"
+        assert not _listens(port), "the port is still bound"
 
 
 # ===================================================================
