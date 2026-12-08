@@ -156,6 +156,7 @@ TRANSIENT_ACCEPT_ERRNOS = frozenset(
                                       "ENETDOWN", "ENETUNREACH", "EHOSTUNREACH",
                                       "EINTR") if hasattr(errno, name))
 RELAY_STOP_TIMEOUT = 1.5          # s; per round: wait for the relays of a torn-down forward to stop
+PRUNE_EVERY = 32                  # connections between scans that drop finished relays
 UNREACHABLE_WARN_EVERY = 60       # s; at most one "target unreachable" warning per this
 LOCK_DIR = "~/.local/state/priestsh"  # one lock file per tunnel: refuses a second copy on this host
 
@@ -406,15 +407,19 @@ def reverse_forward(conn, remote_port, local_port, local_host="localhost"):
     lock = threading.Lock()
     tunnels = []
     state = {"closed": False, "warned": float("-inf"), "quiet": 0}
+    connect_failed = RateLimitedWarnings(UNREACHABLE_WARN_EVERY)
+    since_prune = [0]
 
     def unreachable(exc):
         with lock:
-            if state["closed"]:
-                # This forward is going away (a layer-1 recreate, or a reconnect):
-                # the connection failed because we closed it, not because the
-                # other end is down, and a warning here would read as a new fault.
-                logger.debug("a forwarded connection failed as the forward "
-                             "closed: %s", exc)
+            if state["closed"] or not transport.is_active():
+                # Either this forward is being torn down, or the transport is
+                # gone and the connection failed because of that: the other end
+                # did not refuse it. A warning would read as a new fault. A
+                # target that is really down warns again on the next check,
+                # which travels through the next forward and its fresh limiter.
+                logger.debug("a forwarded connection failed while the transport "
+                             "was going away: %s", exc)
                 return
             now = time.monotonic()
             loud = now - state["warned"] >= UNREACHABLE_WARN_EVERY
@@ -442,14 +447,14 @@ def reverse_forward(conn, remote_port, local_port, local_host="localhost"):
             unreachable(exc)        # say why before the client sees the close
             channel.close()
             return
-        with lock:
-            if not state["closed"]:
-                try:
-                    _add_relay(tunnels, channel, sock)
-                except Exception as exc:
-                    logger.warning("cannot handle a forwarded connection: %s", exc)
-                return
-        sock.close()               # the forward was torn down meanwhile
+        try:
+            with lock:
+                if not state["closed"]:
+                    _add_relay(tunnels, channel, sock, since_prune)
+                    return
+        except Exception as exc:
+            connect_failed.warn(f"cannot handle a forwarded connection: {exc}")
+        sock.close()               # torn down, or no relay could start
         channel.close()
 
     def handler(channel, origin, server):
@@ -519,6 +524,33 @@ class ReverseTunnelStrategy(TunnelStrategy):
         return True
 
 
+class RateLimitedWarnings:
+    """At most one warning per ``every`` seconds, counting the ones it swallowed.
+
+    The failures it is for happen in floods -- a connection storm, a moment
+    without file descriptors -- and one line per connection in a log with no
+    rotation is not information, it is the loss of the signal. ``unreachable``
+    keeps its own copy of this logic, because its tests pin its exact wording.
+    """
+
+    def __init__(self, every):
+        self._every = every
+        self._lock = threading.Lock()
+        self._warned = float("-inf")
+        self._quiet = 0
+
+    def warn(self, message):
+        with self._lock:
+            now = time.monotonic()
+            if now - self._warned < self._every:
+                self._quiet += 1
+                logger.debug("%s (suppressed)", message)
+                return
+            quiet, self._warned, self._quiet = self._quiet, now, 0
+        more = f"; {quiet} more since the last warning" if quiet else ""
+        logger.warning("%s%s", message, more)
+
+
 def _stop_relays(relays):
     """Stop every relay, then join them -- in bounded time.
 
@@ -561,26 +593,40 @@ def _stop_relays(relays):
                            "on its own (it is a daemon thread)")
 
 
-def _add_relay(tunnels, channel, sock):
-    """Record a relay for ``channel``/``sock``, dropping the ones that finished.
+def _wait_for_wake(wake_r, timeout=1.0):
+    """Wait for the teardown's wake byte, or for ``timeout``. Returns True if it
+    came. Used where a loop would otherwise sleep where nothing can wake it."""
+    try:
+        ready, _, _ = select.select([wake_r], [], [], timeout)
+    except (OSError, ValueError):
+        return True               # the socket is gone: the teardown is here
+    return bool(ready)
+
+
+def _add_relay(tunnels, channel, sock, since_prune):
+    """Record a relay for ``channel``/``sock``, now and then dropping the ones
+    that finished.
 
     A finished ``Tunnel`` keeps its channel, both sockets and its buffers alive
     (measured at ~10 KB per finished connection), and the forward's health check
     opens one of these every few seconds, so an idle healthy forward would
     otherwise grow by tens of megabytes a day for the life of the session.
 
-    Raises if the thread cannot start (a pids limit in a connection flood), after
-    closing both ends, so the caller turns it into one warning instead of a
-    traceback in the teardown.
-    """
-    tunnels[:] = [relay for relay in tunnels if relay.is_alive()]
+    Dropping them is a scan of the live list, and this runs under the forward's
+    lock, so it happens once every ``PRUNE_EVERY`` connections instead of once
+    per connection (measured 1.36 ms per new connection at 2000 live relays).
+    ``since_prune`` is the caller's counter, so the bound on held memory is
+    ``PRUNE_EVERY`` finished relays, not zero.
+
+    Raises if the thread cannot start (a pids limit in a connection flood). It
+    closes nothing: ``Channel.close`` can wait for window on a stalled link, and
+    the caller does it outside the lock, where a teardown is not held up."""
+    since_prune[0] += 1
+    if since_prune[0] >= PRUNE_EVERY:
+        tunnels[:] = [relay for relay in tunnels if relay.is_alive()]
+        since_prune[0] = 0
     relay = Tunnel(channel=channel, sock=sock, finished=threading.Event())
-    try:
-        relay.start()
-    except Exception:
-        channel.close()
-        sock.close()
-        raise
+    relay.start()
     tunnels.append(relay)
     return relay
 
@@ -624,17 +670,21 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
     transport = conn.transport
     lock = threading.Lock()
     tunnels = []
-    state = {"closed": False, "fd_warned": False,
-             "warned": float("-inf"), "quiet": 0}
+    state = {"closed": False, "warned": float("-inf"), "quiet": 0}
+    serve_failed = RateLimitedWarnings(UNREACHABLE_WARN_EVERY)
+    fd_exhausted = RateLimitedWarnings(UNREACHABLE_WARN_EVERY)
+    since_prune = [0]
 
     def unreachable(exc):
         with lock:
-            if state["closed"]:
-                # This forward is going away (a layer-1 recreate, or a reconnect):
-                # the connection failed because we closed it, not because the
-                # other end is down, and a warning here would read as a new fault.
-                logger.debug("a forwarded connection failed as the forward "
-                             "closed: %s", exc)
+            if state["closed"] or not transport.is_active():
+                # Either this forward is being torn down, or the transport is
+                # gone and the connection failed because of that: the other end
+                # did not refuse it. A warning would read as a new fault. A
+                # target that is really down warns again on the next check,
+                # which travels through the next forward and its fresh limiter.
+                logger.debug("a forwarded connection failed while the transport "
+                             "was going away: %s", exc)
                 return
             now = time.monotonic()
             loud = now - state["warned"] >= UNREACHABLE_WARN_EVERY
@@ -662,14 +712,17 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
             return
         try:
             with lock:
-                if state["closed"]:     # torn down while this channel was opening
-                    channel.close()
-                    client.close()
+                if not state["closed"]:
+                    _add_relay(tunnels, channel, client, since_prune)
                     return
-                _add_relay(tunnels, channel, client)
         except Exception as exc:
-            logger.warning("cannot serve a forwarded connection: %s", exc)
-            client.close()
+            serve_failed.warn(f"cannot serve a forwarded connection: {exc}")
+        # Outside the lock, and for both ways of getting here: the forward was
+        # torn down while this channel was opening, or no relay could start.
+        # Channel.close sends EOF and CLOSE, which can wait for window on a
+        # stalled link, so a teardown must not be queued behind it.
+        channel.close()
+        client.close()
 
     def accept_loop():
         """Hand every local client to a worker thread, until the forward is torn
@@ -687,16 +740,26 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
         Not every ``accept()`` error means "the listener went away": Linux
         documents a set of errnos to treat like EAGAIN, and running out of file
         descriptors -- a couple of fds per relay -- is a condition this recovers
-        from, not one to die quietly in."""
+        from, not one to die quietly in.
+
+        ``poll`` rather than ``select``: ``select`` raises ValueError for any
+        descriptor at or above 1024, which is exactly the state an operator who
+        raised the fd limit and then ran out of them is in. The wait is on
+        ``wake_r`` too, so a back-off can be ended by a teardown."""
+        poller = select.poll()
+        poller.register(listener, select.POLLIN)
+        poller.register(wake_r, select.POLLIN)
         try:
             while True:
                 try:
-                    ready, _, _ = select.select([listener, wake_r], [], [],
-                                                ACCEPT_POLL)
-                except (OSError, ValueError):   # the listener went away under us
+                    events = dict(poller.poll(int(ACCEPT_POLL * 1000)))
+                except OSError as exc:       # the listener went away under us
+                    logger.warning("cannot wait for forwarded connections: %s", exc)
                     return
-                if wake_r in ready or state["closed"]:
+                if wake_r.fileno() in events or state["closed"]:
                     return
+                if listener.fileno() not in events:
+                    continue
                 try:
                     client, addr = listener.accept()
                 except BlockingIOError:         # nothing pending after all
@@ -706,14 +769,16 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
                     if code in TRANSIENT_ACCEPT_ERRNOS:
                         continue           # this connection is gone, not the listener
                     if code in (errno.EMFILE, errno.ENFILE):
-                        if not state["fd_warned"]:
-                            state["fd_warned"] = True
-                            logger.warning("out of file descriptors; retrying the "
-                                           "forwarded connections: %s", exc)
-                        time.sleep(1)      # the backlog is still full: back off
+                        fd_exhausted.warn(f"out of file descriptors; retrying the "
+                                          f"forwarded connections: {exc}")
+                        # The backlog stays full while the descriptors are gone,
+                        # so wait -- on the wake socket, which a teardown can end.
+                        if _wait_for_wake(wake_r):
+                            return
                         continue
                     logger.warning("cannot accept forwarded connections: %s", exc)
                     return
+                client.setblocking(True)     # see the note in the comment below
                 try:
                     client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except OSError as exc:
@@ -735,6 +800,12 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((local_host, local_port))
         listener.listen(LOCAL_LISTEN_BACKLOG)
+        # Non-blocking, so accept() can never sleep: the teardown joins this
+        # thread. The accepted sockets are set blocking again by hand, because
+        # CPython's accept() only forces blocking when the listener had a
+        # *positive* timeout (Lib/socket.py, issue #7995) and this one has 0 --
+        # on Linux accept(2) does not pass O_NONBLOCK on, but on macOS it does,
+        # and a relay's blocking sendall would then fail on the first slow client.
         listener.setblocking(False)
         acceptor = threading.Thread(target=accept_loop, daemon=True,
                                     name="priestsh-forward-accept")
@@ -806,14 +877,46 @@ class ForwardTunnelStrategy(TunnelStrategy):
             sock.close()
 
     def check_health(self, conn):
-        # Listener is local to this process; probe by connecting to 127.0.0.1.
+        # Two halves, because the listener is local to this process: a connect to
+        # 127.0.0.1 proves the forward exists, and only that. A remote that has
+        # stopped answering -- a NAT timeout, a wedged sshd, a link that went
+        # silent -- leaves both the listener and the TCP connection looking fine,
+        # and every new client then pins a worker thread and an fd waiting for a
+        # channel open that never completes. The second half is the round trip.
         try:
             with socket.create_connection(("127.0.0.1", self.local_port),
                                           timeout=self.probe_timeout):
-                return True
+                pass
         except OSError as e:
             logger.warning("forward tunnel check failed: %s", e)
             return False
+        return self._remote_answers(conn)
+
+    def _remote_answers(self, conn):
+        """Ask the remote to answer at all: the request OpenSSH's
+        ``ServerAliveInterval`` sends, which sshd replies to with REQUEST_FAILURE.
+
+        The answer is not the point; the round trip is. It opens no channel and no
+        session, so like the reverse probe it costs nothing in the remote's auth
+        log. ``global_request`` gives up by itself once the transport is gone (it
+        polls ``active`` every 0.1 s); a remote whose TCP is up but which never
+        replies is what the watchdog is for, and a fired watchdog closes the
+        transport, which ends the session and takes us to layer 2 -- the same
+        recovery reverse mode gets from its probe."""
+        transport = conn.transport
+        with TransportWatchdog(conn, self.probe_timeout,
+                               "the remote's answer to a keep-alive request") as guard:
+            try:
+                transport.global_request("keepalive@openssh.com", wait=True)
+            except Exception as exc:
+                logger.debug("the remote did not answer a keep-alive request: %s", exc)
+                return False
+        if not transport.is_active():
+            return False
+        if guard.fired:
+            logger.warning("forward tunnel check failed: %s", guard.reason)
+            return False
+        return True
 
 
 def make_strategy(mode, local_port, remote_port, probe_timeout=PROBE_TIMEOUT):

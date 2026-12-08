@@ -1233,12 +1233,18 @@ class _FakeTransport:
     only needs fileno/recv/sendall/close, so a socket passes for a channel --
     and records how it was asked to open one."""
 
-    def __init__(self, target=None, refuse=False, slow_first=False):
+    def __init__(self, target=None, refuse=False, slow_first=False, channel=None):
         self.target = target            # where a channel is connected to
         self.refuse = refuse            # the remote refuses (target down)
         self.slow_first = slow_first    # the first open waits for ``gate``
+        self.channel = channel          # a channel object of the test's own
         self.gate = None
         self.calls = []
+
+    def is_active(self):
+        return not self.closed
+
+    closed = False
 
     def open_channel(self, kind, dest_addr=None, src_addr=None, timeout=None):
         self.calls.append((kind, dest_addr, src_addr, timeout))
@@ -1246,6 +1252,8 @@ class _FakeTransport:
             assert self.gate.wait(5), "the test never released the open"
         if self.refuse:
             raise SSHException("channel open failure: connect failed")
+        if self.channel is not None:
+            return self.channel
         return socket.create_connection(self.target, timeout=5)
 
 
@@ -1537,13 +1545,17 @@ class TestRelayLifecycle:
         # Tunnel holds its channel, both sockets and its buffers (~10 KB measured):
         # an idle healthy forward would otherwise grow by tens of MB a day.
         relays = []
+        since_prune = [0]
         for _ in range(5):
             channel, sock = socket.socketpair()
-            relay = priestsh._add_relay(relays, channel, sock)
+            relay = priestsh._add_relay(relays, channel, sock, since_prune)
             relay.finished.set()
             assert _wait_for(lambda: not relay.is_alive())
+        # The scan is amortised: a new connection must not pay for it every time.
+        assert len(relays) == 5, "the list was scanned before PRUNE_EVERY connections"
+        since_prune[0] = priestsh.PRUNE_EVERY - 1
         channel, sock = socket.socketpair()
-        priestsh._add_relay(relays, channel, sock)
+        priestsh._add_relay(relays, channel, sock, since_prune)
         assert len(relays) == 1, f"{len(relays)} relays kept after 5 finished"
         channel.close()
         sock.close()
@@ -1611,6 +1623,11 @@ class _FlakySocketModule:
         made = self.listener_class(*args, **kwargs)
         self.made.append(made)
         return made
+
+    def socketpair(self, *args, **kwargs):
+        left, right = socket.socketpair(*args, **kwargs)
+        self.made.extend((left, right))
+        return left, right
 
 
 class TestAcceptLoopResilience:
@@ -1693,8 +1710,9 @@ class TestAcceptLoopResilience:
         with pytest.raises(OSError), patch("priestsh.socket", module):
             cm = priestsh.local_forward(conn, port, 8000)
             cm.__enter__()
+        assert module.made, "no socket was even created"
         for made in module.made:
-            assert made.fileno() == -1, f"a socket outlived the failed set-up"
+            assert made.fileno() == -1, "a socket outlived the failed set-up"
         assert not _listens(port), "the port is still bound"
 
 
@@ -2385,3 +2403,315 @@ class TestProbeTimeout:
         conn.transport.open_channel.return_value = MagicMock()
         s.check_health(conn)
         assert conn.transport.open_channel.call_args.kwargs["timeout"] == 9
+
+
+# ===================================================================
+# 7i. What the second review round asked for
+# ===================================================================
+
+class TestForwardProbeIsEndToEnd:
+    """The forward's health check used to be a connect to 127.0.0.1, which
+    proves the listener exists and nothing else. A remote that stopped answering
+    -- a NAT timeout, a wedged sshd, a link that went silent -- leaves the
+    listener up and the TCP connection looking fine, while every new client pins
+    a worker thread and an fd waiting for a channel open that never completes."""
+
+    class _Transport:
+        def __init__(self, answer=True, hang=False):
+            self.answer = answer
+            self.hang = hang
+            self.active = True
+            self.closed = False
+            self.requests = []
+            self.gate = threading.Event()
+
+        def global_request(self, kind, data=None, wait=True):
+            self.requests.append((kind, wait))
+            if self.hang:
+                # A remote whose TCP is up but which never replies. It polls
+                # ``active`` while it waits, as paramiko's does, so the only
+                # thing that can end this wait is the watchdog closing us --
+                # bounded at 3 s so a missing guard costs seconds, not the suite.
+                for _ in range(30):
+                    if self.gate.wait(0.1):
+                        raise SSHException("Socket is closed")
+                    if not self.is_active():
+                        return None
+                raise SSHException("Socket is closed")
+            return None if not self.answer else MagicMock()
+
+        def is_active(self):
+            return self.active and not self.closed
+
+        def close(self):
+            self.closed = True
+            self.active = False
+
+    @staticmethod
+    def _listening_port():
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        port = sock.getsockname()[1]
+        TestForwardProbeIsEndToEnd._sockets.append(sock)
+        return port
+
+    _sockets = []
+
+    def test_the_check_asks_the_remote_to_answer(self):
+        port = self._listening_port()
+        transport = self._Transport()
+        conn = MagicMock()
+        conn.transport = transport
+        strategy = ForwardTunnelStrategy(local_port=port, remote_port=80)
+        assert strategy.check_health(conn) is True
+        assert transport.requests == [("keepalive@openssh.com", True)], transport.requests
+
+    def test_a_remote_that_does_not_answer_fails_the_check_and_is_closed(self):
+        # The watchdog is the point: without it the check would sit in
+        # global_request for as long as the remote stays silent.
+        port = self._listening_port()
+        transport = self._Transport(hang=True)
+        conn = MagicMock()
+        conn.transport = transport
+        strategy = ForwardTunnelStrategy(local_port=port, remote_port=80,
+                                         probe_timeout=0.2)
+        t0 = time.monotonic()
+        assert strategy.check_health(conn) is False
+        took = time.monotonic() - t0
+        assert transport.closed, "a silent remote was left connected"
+        assert took < 2, f"the check took {took:.1f}s: no watchdog"
+        transport.gate.set()
+
+    def test_a_dead_listener_fails_before_asking(self):
+        # No listener: nothing to probe, and no request to waste.
+        strategy = ForwardTunnelStrategy(local_port=_refusing_port(), remote_port=80)
+        conn = MagicMock()
+        conn.transport = self._Transport()
+        assert strategy.check_health(conn) is False
+        assert conn.transport.requests == []
+
+    def teardown_method(self):
+        for sock in self._sockets:
+            sock.close()
+        self._sockets.clear()
+
+
+class TestRound2Gaps:
+    """Guards whose absence CPython hides: a socket closed by refcounting looks
+    exactly like one closed on purpose, until something holds a reference or
+    watches for the warning."""
+
+    @staticmethod
+    def _open(port, **kwargs):
+        conn = MagicMock()
+        conn.transport = _FakeTransport(**kwargs)
+        cm = priestsh.local_forward(conn, port, 8000)
+        cm.__enter__()
+        return conn.transport, cm
+
+    def test_an_open_failing_after_the_teardown_is_not_a_warning(self, caplog):
+        # A held open that *succeeds* after the teardown never reaches the
+        # warning at all; this one fails, as a refused target does.
+        gate = threading.Event()
+        port = _refusing_port()
+        transport = _FakeTransport(refuse=True, slow_first=True)
+        transport.gate = gate
+        conn = MagicMock()
+        conn.transport = transport
+        cm = priestsh.local_forward(conn, port, 8000)
+        cm.__enter__()
+        client = socket.create_connection(("127.0.0.1", port), timeout=5)
+        client.settimeout(5)
+        assert _wait_for(lambda: transport.calls)
+        cm.__exit__(None, None, None)
+        with caplog.at_level(logging.DEBUG, logger="priestsh"):
+            gate.set()
+            assert client.recv(16) == b""
+            assert _wait_for(lambda: "while the transport" in caplog.text), caplog.text
+        assert "cannot reach the remote" not in caplog.text, caplog.text
+        client.close()
+
+    def test_a_gone_transport_is_not_a_warning_either(self, caplog):
+        # Layer 2 in progress: the connection failed because the transport is
+        # gone, not because the target refused it.
+        port = _refusing_port()
+        transport, cm = self._open(port, refuse=True)
+        transport.closed = True
+        with caplog.at_level(logging.WARNING, logger="priestsh"):
+            for _ in range(2):
+                client = socket.create_connection(("127.0.0.1", port), timeout=5)
+                client.settimeout(5)
+                assert client.recv(16) == b""
+                client.close()
+            time.sleep(0.2)
+        cm.__exit__(None, None, None)
+        assert "cannot reach the remote" not in caplog.text, caplog.text
+
+    def test_the_shutdown_round_closes_the_channel_of_a_stuck_relay(self):
+        # A relay asleep in Channel.sendall (the remote stopped granting window)
+        # is woken only by closing the channel: shutting the local socket does
+        # not reach a paramiko wait.
+        woken = threading.Event()
+
+        class WindowStuckRelay:
+            def __init__(self):
+                self.finished = threading.Event()
+                self.sock = socket.socket()      # unconnected: shutdown() raises
+                self.channel = MagicMock()
+                self.channel.close.side_effect = woken.set
+                self.thread = threading.Thread(target=woken.wait, daemon=True)
+
+            def start(self):
+                self.thread.start()
+
+            def join(self, timeout=None):
+                self.thread.join(timeout)
+
+            def is_alive(self):
+                return self.thread.is_alive()
+
+        relay = WindowStuckRelay()
+        relay.start()
+        priestsh._stop_relays([relay])
+        assert not relay.is_alive(), "the channel of a stuck relay was never closed"
+        relay.sock.close()
+
+    def test_out_of_fds_backs_off_and_warns_once(self, caplog):
+        class AlwaysEmfile(_FlakyListener):
+            def accept(self):
+                self.failures += 1
+                raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+        port = _refusing_port()
+        conn = MagicMock()
+        conn.transport = _FakeTransport()
+        module = _FlakySocketModule(AlwaysEmfile)
+        with caplog.at_level(logging.WARNING, logger="priestsh"), \
+                patch("priestsh.socket", module):
+            cm = priestsh.local_forward(conn, port, 8000)
+            cm.__enter__()
+            client = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                time.sleep(2.5)
+                tries = module.made[0].failures
+                assert tries <= 4, f"{tries} accept() calls in 2.5 s: no back-off"
+            finally:
+                cm.__exit__(None, None, None)
+                client.close()
+        warnings = [r.getMessage() for r in caplog.records
+                    if "file descriptors" in r.getMessage()]
+        assert len(warnings) == 1, warnings
+
+    def test_an_unexpected_accept_error_ends_the_loop_with_one_warning(self, caplog):
+        class Broken(_FlakyListener):
+            def accept(self):
+                self.failures += 1
+                raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+
+        port = _refusing_port()
+        conn = MagicMock()
+        conn.transport = _FakeTransport()
+        module = _FlakySocketModule(Broken)
+        with caplog.at_level(logging.WARNING, logger="priestsh"), \
+                patch("priestsh.socket", module):
+            cm = priestsh.local_forward(conn, port, 8000)
+            cm.__enter__()
+            client = socket.create_connection(("127.0.0.1", port), timeout=5)
+            try:
+                time.sleep(0.5)
+                assert module.made[0].failures == 1, f"{module.made[0].failures} retries"
+            finally:
+                cm.__exit__(None, None, None)
+                client.close()
+        assert caplog.text.count("cannot accept forwarded connections") == 1
+
+    def test_the_teardown_closes_the_listener_itself(self):
+        # Hold a reference, so CPython's refcounting cannot close it for us.
+        port = _refusing_port()
+        conn = MagicMock()
+        conn.transport = _FakeTransport()
+        module = _FlakySocketModule(_FlakyListener)
+        with patch("priestsh.socket", module):
+            cm = priestsh.local_forward(conn, port, 8000)
+            cm.__enter__()
+            listener = module.made[0]
+            assert listener.fileno() != -1
+            cm.__exit__(None, None, None)
+        assert listener.fileno() == -1, "the listener was left for the GC to close"
+
+    def test_a_late_client_is_closed_not_left_to_the_gc(self):
+        import gc
+        import warnings as warnings_module
+        server = _EchoServer()
+        gate = threading.Event()
+        port = _refusing_port()
+        transport = _FakeTransport(target=("127.0.0.1", server.port), slow_first=True)
+        transport.gate = gate
+        conn = MagicMock()
+        conn.transport = transport
+        cm = priestsh.local_forward(conn, port, 8000)
+        cm.__enter__()
+        stuck = socket.create_connection(("127.0.0.1", port), timeout=5)
+        stuck.settimeout(5)
+        assert _wait_for(lambda: transport.calls)
+        cm.__exit__(None, None, None)
+        with warnings_module.catch_warnings(record=True) as caught:
+            warnings_module.simplefilter("always", ResourceWarning)
+            gate.set()
+            assert stuck.recv(16) == b""
+            time.sleep(0.5)
+            gc.collect()
+        leaked = [str(w.message) for w in caught
+                  if issubclass(w.category, ResourceWarning)
+                  and f"laddr=('127.0.0.1', {port})" in str(w.message)]
+        assert not leaked, leaked
+        stuck.close()
+        server.close()
+
+    def test_reverse_a_connect_failing_after_the_teardown_is_not_a_warning(self, caplog):
+        conn = MagicMock()
+        cm = real_reverse_forward(conn, 8000, _refusing_port(), local_host="127.0.0.1")
+        cm.__enter__()
+        handler = conn.transport.request_port_forward.call_args.kwargs["handler"]
+        cm.__exit__(None, None, None)
+        channel, client = socket.socketpair()
+        with caplog.at_level(logging.DEBUG, logger="priestsh"):
+            handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))
+            client.settimeout(3)
+            assert client.recv(10) == b""
+        assert "cannot reach the local service" not in caplog.text, caplog.text
+        client.close()
+
+    def test_a_teardown_is_not_queued_behind_a_close_that_waits(self):
+        # Channel.close sends EOF and CLOSE, and on a stalled link that can wait
+        # for window. It runs outside the forward's lock, so a recreate is not
+        # queued behind a connection that is already on its way out.
+        port = _refusing_port()
+        closing = threading.Event()
+        release = threading.Event()
+        channel = MagicMock(name="stalled-channel")
+        channel.close.side_effect = lambda: (closing.set(), release.wait(5))
+        conn = MagicMock()
+        conn.transport = _FakeTransport(channel=channel)
+
+        with patch.object(priestsh.Tunnel, "start",
+                          side_effect=RuntimeError("cannot start new thread")):
+            cm = priestsh.local_forward(conn, port, 8000)
+            cm.__enter__()
+            try:
+                client = socket.create_connection(("127.0.0.1", port), timeout=5)
+                client.settimeout(5)
+                assert closing.wait(5), "the channel was never closed"
+                done = threading.Event()
+                threading.Thread(
+                    target=lambda: (cm.__exit__(None, None, None), done.set()),
+                    daemon=True).start()
+                try:
+                    assert done.wait(2), ("the teardown waited for a close that was "
+                                          "still waiting: it runs under the lock")
+                finally:
+                    release.set()
+                    client.close()
+            finally:
+                cm.__exit__(None, None, None)

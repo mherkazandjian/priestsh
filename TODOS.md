@@ -30,10 +30,9 @@ each with the measurement that showed it:
 - The preflight bind that fails fast on a taken port did not set `SO_REUSEADDR`, so it also failed against
   a TIME-WAIT socket left by the forward's own teardown — turning a layer-1 recreate into a full reconnect
   for the ~60 s the kernel keeps the socket.
-
-Verified: 162 unit tests, 58 mutants with 0 survivors, and the Docker integration suite 12/12.
 - `listen(1)` (a burst overflows the backlog) and a 10 ms busy-poll accept loop are now a real backlog and
-  a `select` with a timeout.
+  a `poll` with a timeout -- `poll`, not `select`, because `select` raises for any descriptor at or above
+  1024, which is where an operator who raised the fd limit ends up.
 - Writing it turned up a bug of its own: the accept loop called `accept()` whatever `select` had reported,
   so on a timed-out select -- an idle forward -- it slept forever and the teardown's join never returned.
   The listener is non-blocking now; the integration test found it, the unit test pins it.
@@ -42,7 +41,10 @@ A review of the branch (13 findings, each with a repro) then found four more thi
 `reverse_forward`: the unbounded relay join above, the relay list above, the preflight bind above, and the
 client-facing open deadline. All four are fixed here; the review's other findings are the accept loop's
 errno handling, relays the OS refuses to start, and warnings logged for connections the teardown itself
-closed.
+closed. A second review of the fixes (11 findings) found that the forward's health check was a local
+connect and so blind to a remote that had stopped answering -- every new client then pins a worker thread
+and an fd on a channel open that never completes. The check now ends with the request OpenSSH's
+`ServerAliveInterval` sends, under the same watchdog as everything else that waits on the remote.
 
 Once both modes are native, fabric is used only for `Connection` and `Tunnel`. Consider plain paramiko:
 fabric's `@opens` silently logs in again on a closed transport, which is why `require_connection` exists.
@@ -99,5 +101,15 @@ side; the stale-only cleanup still keeps them from fighting over the remote port
 - `ss` is Linux-only: on another remote OS the cleanup finds nothing. Detect that and log once.
 - OpenSSH renamed its per-session process (`sshd` to `sshd-session` in 9.8). Keep
   `RemoteCleanup.SSHD_NAMES` current.
+- A reverse health probe that times out leaks a channel on the remote: paramiko sends no CLOSE for an
+  abandoned open and hands back no handle when it times out, so there is nothing to close when the
+  confirmation arrives late. It is bounded -- three failed checks escalate to a reconnect, which ends the
+  session and every orphan with it -- and it only accumulates while latency hovers around
+  `probe_timeout`. Fixing it means tracking pending probes ourselves; forward mode does not have this
+  problem, since its listener is local and its check no longer opens a channel at all.
+- Relays above fd 1023: fabric's `Tunnel` waits with `select`, which raises `ValueError` for a descriptor
+  at or above 1024, so a process that raises its fd limit and then passes that many can have forwarded
+  connections reset under it. The accept loop moved to `poll` for this reason; the relay is fabric's, and
+  replacing it is part of the plain-paramiko idea above.
 - The instance lock is a `flock`. Where the filesystem has no lock support (`ENOLCK`, some NFS
   homes) the tool runs unguarded with a warning; a pid-file fallback is possible.
