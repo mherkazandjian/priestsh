@@ -24,6 +24,10 @@ Architecture (single file, organized into small classes):
     reverse_forward     ssh -R on paramiko directly (not fabric's forward_remote):
                         a local service that is down closes just the forwarded
                         connection, never the SSH session.
+    local_forward       ssh -L on paramiko directly (not fabric's forward_local):
+                        a remote target that is down closes just the forwarded
+                        connection, and a torn-down forward stops all of its
+                        relays together instead of one at a time.
     TransportWatchdog   closes the SSH transport when a step that waits on the
                         remote's reply overruns (a silently dead link).
     GuardedForward      a TunnelStrategy's forward, with its set-up and its
@@ -104,6 +108,7 @@ import fcntl
 import hashlib
 import ipaddress
 import signal
+import select
 import socket
 import logging
 import argparse
@@ -134,7 +139,10 @@ REPLY_TIMEOUT = 10                # s; bound each wait for the remote's reply (f
 REMOTE_COMMAND_TIMEOUT = 10       # s; bound each cleanup command (a stalled sudo must not hang a reconnect)
 STALE_AFTER_KEEPALIVES = 3        # an ssh session silent for this many keep-alive intervals is stale
 LOCAL_CONNECT_TIMEOUT = 5         # s; reverse mode: connect a forwarded connection to the local service
-UNREACHABLE_WARN_EVERY = 60       # s; at most one "local service unreachable" warning per this
+LOCAL_LISTEN_BACKLOG = 128        # forward mode: pending local connections the listener holds (fabric: 1)
+REMOTE_OPEN_TIMEOUT = 5           # s; forward mode: open a forwarded connection's channel on the remote
+ACCEPT_POLL = 1                   # s; forward mode: how long the accept thread waits for a client
+UNREACHABLE_WARN_EVERY = 60       # s; at most one "target unreachable" warning per this
 LOCK_DIR = "~/.local/state/autossh"  # one lock file per tunnel: refuses a second copy on this host
 
 
@@ -348,7 +356,7 @@ class TunnelStrategy:
 
     def open(self, conn):
         """Return the forward as a context manager (reverse: reverse_forward;
-        forward: Fabric's forward_local)."""
+        forward: local_forward)."""
         raise NotImplementedError
 
     def check_health(self, conn) -> bool:
@@ -492,6 +500,144 @@ class ReverseTunnelStrategy(TunnelStrategy):
         return True
 
 
+@contextlib.contextmanager
+def local_forward(conn, local_port, remote_port, remote_host="localhost",
+                  local_host="localhost"):
+    """``ssh -L local_port:remote_host:remote_port`` on ``conn``'s transport:
+    fabric's ``forward_local``, minus four defects.
+
+    - fabric's accept loop opened each forwarded connection's ``direct-tcpip``
+      channel inline, with no error handling. A refused remote target raised
+      inside the ``TunnelManager`` thread and ended it: invoke's thread wrapper
+      keeps the dead thread's frame, and with it the listening socket, so the
+      port stayed bound with nobody accepting -- local clients hung while the
+      tunnel check (a local connect) kept passing -- and the forward's exit then
+      re-raised the stored exception. Here every client gets a worker thread, and
+      a failed open closes just that client (one warning per
+      ``UNREACHABLE_WARN_EVERY``): what ``ssh -L`` does with a dead target.
+    - The same inline open ran with paramiko's default channel timeout
+      (``Transport.channel_timeout``, 1 h), so one peer whose remote is slow to
+      answer blocked every new connection behind it. Here the open is bounded
+      (``REMOTE_OPEN_TIMEOUT``) and happens off the accept loop.
+    - fabric's teardown stopped its relay threads one at a time and joined each
+      (an idle one notices its stop flag within its 1 s ``select`` timeout), so
+      ~10 idle forwarded connections overran ``REPLY_TIMEOUT`` on a healthy
+      link, and ``GuardedForward``'s watchdog turned a layer-1 tunnel recreate
+      into a layer-2 reconnect. Here all of them are told to stop, then joined.
+    - ``listen(1)`` -- a burst of connections overflows the backlog -- and a
+      10 ms busy-poll accept loop become a real backlog and a ``select`` with a
+      timeout.
+
+    The relay is fabric's ``Tunnel``, as in ``reverse_forward``. It uses
+    ``conn.transport`` directly, so it never logs in again by itself; the caller
+    makes sure the transport is up (GuardedForward does), and bounds the set-up
+    and the teardown waits."""
+    transport = conn.transport
+    lock = threading.Lock()
+    tunnels = []
+    state = {"closed": False, "warned": float("-inf"), "quiet": 0}
+
+    def unreachable(exc):
+        with lock:
+            now = time.monotonic()
+            loud = now - state["warned"] >= UNREACHABLE_WARN_EVERY
+            if loud:
+                quiet, state["warned"], state["quiet"] = state["quiet"], now, 0
+            else:
+                state["quiet"] += 1
+        if loud:
+            more = f"; {quiet} more since the last warning" if quiet else ""
+            logger.warning("cannot reach the remote service %s:%s (%s): closing "
+                           "the forwarded connection; the tunnel stays up%s",
+                           remote_host, remote_port, exc, more)
+        else:
+            logger.debug("cannot reach the remote service %s:%s (%s)",
+                         remote_host, remote_port, exc)
+
+    def serve(client, addr):
+        """One local client: open its channel on the remote, then relay it."""
+        try:
+            channel = transport.open_channel(
+                "direct-tcpip", (remote_host, remote_port), addr,
+                timeout=REMOTE_OPEN_TIMEOUT)
+        except Exception as exc:
+            client.close()
+            unreachable(exc)        # say why before the client sees the close
+            return
+        with lock:
+            if state["closed"]:     # torn down while this channel was opening
+                channel.close()
+                return
+            tunnel = Tunnel(channel=channel, sock=client, finished=threading.Event())
+            tunnels.append(tunnel)
+            tunnel.start()
+
+    def accept_loop():
+        """Hand every local client to a worker thread, until the forward is torn
+        down. Fabric's accept loop did the same, but it also opened the channels
+        there; here it only accepts, and waits in ``select`` with a timeout
+        instead of busy-polling every 10 ms. It closes the listener itself, so
+        the port is free by the time the teardown's join returns, and nothing
+        ever selects on a descriptor another thread closed."""
+        try:
+            while True:
+                try:
+                    ready, _, _ = select.select([listener, wake_r], [], [],
+                                                ACCEPT_POLL)
+                except (OSError, ValueError):   # the listener went away under us
+                    return
+                if wake_r in ready or state["closed"]:
+                    return
+                try:
+                    client, addr = listener.accept()
+                except OSError:
+                    return
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                try:
+                    threading.Thread(target=serve, args=(client, addr),
+                                     daemon=True,
+                                     name="autossh-forward-serve").start()
+                except Exception as exc:
+                    client.close()
+                    logger.warning("cannot handle a forwarded connection: %s", exc)
+        finally:
+            listener.close()
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    wake_r, wake_w = socket.socketpair()
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((local_host, local_port))
+        listener.listen(LOCAL_LISTEN_BACKLOG)
+        acceptor = threading.Thread(target=accept_loop, daemon=True,
+                                    name="autossh-forward-accept")
+        acceptor.start()
+    except BaseException:
+        # No half-open forward: nothing may be left bound or waiting.
+        listener.close()
+        wake_r.close()
+        wake_w.close()
+        raise
+
+    try:
+        yield
+    finally:
+        with lock:
+            state["closed"] = True
+            live = list(tunnels)
+        try:
+            wake_w.sendall(b"\0")      # take the accept thread out of select()
+        except OSError:
+            pass
+        acceptor.join()                # it closes the listener: port free again
+        wake_r.close()
+        wake_w.close()
+        for tunnel in live:
+            tunnel.finished.set()
+        for tunnel in live:
+            tunnel.join()
+
+
 class ForwardTunnelStrategy(TunnelStrategy):
     """ssh -L: local_port on the local machine -> remote's localhost:remote_port."""
 
@@ -505,15 +651,14 @@ class ForwardTunnelStrategy(TunnelStrategy):
                 f"-> remote port {self.remote_port}")
 
     def open(self, conn):
-        # Fabric's forward_local runs the bind in a TunnelManager thread and
-        # swallows failures silently, leaving the context manager "succeed"
-        # with no local listener. Probe the bind synchronously here so the
-        # operator sees a real error instead of mysterious refused connections.
+        # local_forward binds synchronously, so a taken port raises here anyway;
+        # probe first so the operator gets the explanation before any SSH work
+        # starts. Fabric's forward_local ran its bind in a thread and swallowed
+        # the failure, leaving a context manager that "succeeded" with no local
+        # listener -- which is why this check exists.
         self._preflight_bind()
-        return conn.forward_local(
-            local_port=self.local_port,
-            remote_host="localhost",
-            remote_port=self.remote_port)
+        return local_forward(conn, local_port=self.local_port,
+                             remote_port=self.remote_port)
 
     def _preflight_bind(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

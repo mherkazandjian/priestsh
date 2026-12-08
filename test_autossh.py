@@ -1299,7 +1299,8 @@ class TestLocalForward:
         client.sendall(b"ping")
         assert client.recv(10) == b"ping"
         gate.set()
-        assert stuck.recv(16) == b""           # and the stalled one is closed
+        stuck.sendall(b"pong")                 # and the stalled one is served
+        assert stuck.recv(10) == b"pong", "the held-open connection was dropped"
         cm.__exit__(None, None, None)
         server.close()
 
