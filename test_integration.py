@@ -1,15 +1,15 @@
 """
-Integration tests for autossh.py using Docker Compose + toxiproxy.
+Integration tests for priestsh.py using Docker Compose + toxiproxy.
 
 Architecture:
-    autossh container -> toxiproxy:2222 -> sshd:22
+    priestsh container -> toxiproxy:2222 -> sshd:22
 
 Tests use the toxiproxy REST API to inject network faults (latency, reset,
-timeout, bandwidth throttle) and verify that autossh.py detects failures
+timeout, bandwidth throttle) and verify that priestsh.py detects failures
 and reconnects.
 
 Run with:
-    docker compose build && docker compose run --rm autossh
+    docker compose build && docker compose run --rm priestsh
 """
 
 import os
@@ -179,7 +179,7 @@ def toxi_reset():
 def setup_ssh_key():
     """Copy the SSH key from the read-only volume to a local writable path."""
     global _local_key_path
-    tmp_dir = tempfile.mkdtemp(prefix="autossh_test_")
+    tmp_dir = tempfile.mkdtemp(prefix="priestsh_test_")
     local_key = os.path.join(tmp_dir, "id_ed25519")
     shutil.copy2(SSH_KEY_VOLUME_PATH, local_key)
     os.chmod(local_key, 0o600)
@@ -237,9 +237,9 @@ def local_listener():
 
 
 @pytest.fixture()
-def autossh_process(local_listener):
+def priestsh_process(local_listener):
     """
-    Start autossh.py as a subprocess connecting through toxiproxy.
+    Start priestsh.py as a subprocess connecting through toxiproxy.
     Yields the Popen object. Kills the process on teardown.
     """
     ssh_dir = os.path.expanduser("~/.ssh")
@@ -257,7 +257,7 @@ def autossh_process(local_listener):
 
     proc = subprocess.Popen(
         [
-            "python", "autossh.py",
+            "python", "priestsh.py",
             "-H", "toxiproxy",
             "-u", SSH_USER,
             "-l", str(LOCAL_PORT),
@@ -280,8 +280,8 @@ def autossh_process(local_listener):
 
 
 @pytest.fixture()
-def established_tunnel(autossh_process):
-    """Start autossh and wait for the reverse tunnel to become reachable."""
+def established_tunnel(priestsh_process):
+    """Start priestsh and wait for the reverse tunnel to become reachable."""
     try:
         wait_until(
             reverse_tunnel_reachable,
@@ -290,15 +290,15 @@ def established_tunnel(autossh_process):
             description="reverse tunnel established",
         )
     except TimeoutError:
-        # Dump autossh stderr for debugging
-        if autossh_process.poll() is not None:
-            _, stderr = autossh_process.communicate(timeout=5)
+        # Dump priestsh stderr for debugging
+        if priestsh_process.poll() is not None:
+            _, stderr = priestsh_process.communicate(timeout=5)
             pytest.fail(
-                f"autossh exited with code {autossh_process.returncode}\n"
+                f"priestsh exited with code {priestsh_process.returncode}\n"
                 f"stderr:\n{stderr}"
             )
         raise
-    return autossh_process
+    return priestsh_process
 
 
 def write_ssh_config():
@@ -319,18 +319,18 @@ def write_ssh_config():
             )
 
 
-def start_autossh(host, log_path, mode="reverse", local_port=None, remote_port=None):
-    """autossh.py with its stderr in a file the test can read while it runs."""
+def start_priestsh(host, log_path, mode="reverse", local_port=None, remote_port=None):
+    """priestsh.py with its stderr in a file the test can read while it runs."""
     with open(log_path, "w") as log:
         return subprocess.Popen(
-            ["python", "autossh.py", "-m", mode, "-H", host, "-u", SSH_USER,
+            ["python", "priestsh.py", "-m", mode, "-H", host, "-u", SSH_USER,
              "-l", str(LOCAL_PORT if local_port is None else local_port),
              "-r", str(REMOTE_PORT if remote_port is None else remote_port),
              "-i", "5", "-c", "2"],
             stdout=subprocess.DEVNULL, stderr=log)
 
 
-def stop_autossh(proc, timeout=15):
+def stop_priestsh(proc, timeout=15):
     """SIGTERM; return the seconds it took to exit, or None if it had to be
     killed."""
     if proc.poll() is not None:
@@ -363,10 +363,10 @@ def port_holder_pids():
 # ---------------------------------------------------------------------------
 
 class TestTunnelEstablishes:
-    """Verify that autossh.py can establish a reverse tunnel end-to-end."""
+    """Verify that priestsh.py can establish a reverse tunnel end-to-end."""
 
     def test_tunnel_establishes(self, established_tunnel):
-        """Start autossh and verify the reverse tunnel port is reachable on sshd."""
+        """Start priestsh and verify the reverse tunnel port is reachable on sshd."""
         result = run_on_sshd(f"nc -zv localhost {REMOTE_PORT}")
         assert result.returncode == 0, (
             f"Reverse tunnel port {REMOTE_PORT} not reachable on sshd.\n"
@@ -395,7 +395,7 @@ class TestConnectionDropReconnects:
             description="tunnel re-established after connection drop",
         )
 
-        assert proc.poll() is None, "autossh process should still be running"
+        assert proc.poll() is None, "priestsh process should still be running"
 
 
 class TestHighLatencyKeepalive:
@@ -419,7 +419,7 @@ class TestHighLatencyKeepalive:
             description="tunnel re-established after high latency",
         )
 
-        assert proc.poll() is None, "autossh process should still be running"
+        assert proc.poll() is None, "priestsh process should still be running"
 
 
 class TestStallTimeoutRecovery:
@@ -443,7 +443,7 @@ class TestStallTimeoutRecovery:
             description="tunnel re-established after stall",
         )
 
-        assert proc.poll() is None, "autossh process should still be running"
+        assert proc.poll() is None, "priestsh process should still be running"
 
 
 class TestBandwidthThrottle:
@@ -478,7 +478,7 @@ class TestBandwidthThrottle:
                 description="tunnel reachable after throttle removed",
             )
 
-        assert proc.poll() is None, "autossh process should still be running"
+        assert proc.poll() is None, "priestsh process should still be running"
 
 
 class TestRemotePortCleanup:
@@ -499,7 +499,7 @@ class TestRemotePortCleanup:
         if result.returncode != 0:
             pytest.skip("Could not start stale listener on sshd")
 
-        # Write SSH config for autossh.py (direct to sshd, not toxiproxy)
+        # Write SSH config for priestsh.py (direct to sshd, not toxiproxy)
         ssh_dir = os.path.expanduser("~/.ssh")
         os.makedirs(ssh_dir, exist_ok=True)
         config_path = os.path.join(ssh_dir, "config")
@@ -516,7 +516,7 @@ class TestRemotePortCleanup:
 
         proc = subprocess.Popen(
             [
-                "python", "autossh.py",
+                "python", "priestsh.py",
                 "-H", "sshd-direct",
                 "-u", SSH_USER,
                 "-l", str(LOCAL_PORT),
@@ -528,7 +528,7 @@ class TestRemotePortCleanup:
             stderr=subprocess.PIPE,
         )
 
-        # Give autossh enough time to connect and run cleanup
+        # Give priestsh enough time to connect and run cleanup
         time.sleep(10)
 
         proc.send_signal(signal.SIGTERM)
@@ -543,7 +543,7 @@ class TestRemotePortCleanup:
         # Verify RemoteCleanup detected the listener -- and left it alone
         assert "found processes bound to port" in stderr_output, (
             f"RemoteCleanup did not detect the stale listener.\n"
-            f"autossh stderr:\n{stderr_output[-2000:]}"
+            f"priestsh stderr:\n{stderr_output[-2000:]}"
         )
         assert "not an ssh session" in stderr_output, stderr_output[-2000:]
         assert run_on_sshd(f"nc -zv localhost {REMOTE_PORT}").returncode == 0, (
@@ -560,8 +560,8 @@ class TestBlackHoleTeardownIsBounded:
 
     def test_teardown_is_cut_and_the_tunnel_recovers(self, local_listener, tmp_path):
         write_ssh_config()
-        log = tmp_path / "autossh.log"
-        proc = start_autossh("toxiproxy", log)
+        log = tmp_path / "priestsh.log"
+        proc = start_priestsh("toxiproxy", log)
         try:
             wait_until(reverse_tunnel_reachable, timeout=45, interval=2,
                        description="tunnel up")
@@ -573,23 +573,23 @@ class TestBlackHoleTeardownIsBounded:
             toxi_remove_toxic("hole")
             wait_until(reverse_tunnel_reachable, timeout=90, interval=3,
                        description="tunnel back after the black hole")
-            assert proc.poll() is None, "autossh process should still be running"
+            assert proc.poll() is None, "priestsh process should still be running"
         finally:
-            stop_autossh(proc)
+            stop_priestsh(proc)
         # probe every 3 x 5 s (+2 s timeout), then REPLY_TIMEOUT (10 s)
         assert fired_after < 45, f"watchdog fired after {fired_after:.0f}s"
 
     def test_sigterm_on_a_black_holed_link_exits_promptly(self, local_listener, tmp_path):
         write_ssh_config()
-        log = tmp_path / "autossh.log"
-        proc = start_autossh("toxiproxy", log)
+        log = tmp_path / "priestsh.log"
+        proc = start_priestsh("toxiproxy", log)
         try:
             wait_until(reverse_tunnel_reachable, timeout=45, interval=2,
                        description="tunnel up")
             toxi_add_toxic("hole", "timeout", attributes={"timeout": 0})
             time.sleep(3)             # the link is dead; nothing has noticed yet
         finally:
-            took = stop_autossh(proc, timeout=30)
+            took = stop_priestsh(proc, timeout=30)
         assert took is not None and took < 20, (
             f"SIGTERM took {took}s (None = had to be killed)\n{read_log(log)[-2000:]}")
 
@@ -605,7 +605,7 @@ class TestTwoCopiesNeverFight:
     def test_standby_then_takeover(self, local_listener, tmp_path):
         write_ssh_config()
         log_a, log_b = tmp_path / "a.log", tmp_path / "b.log"
-        a = start_autossh("toxiproxy", log_a)
+        a = start_priestsh("toxiproxy", log_a)
         b = None
         try:
             wait_until(reverse_tunnel_reachable, timeout=45, interval=2,
@@ -613,7 +613,7 @@ class TestTwoCopiesNeverFight:
             holder = port_holder_pids()
             assert holder, ("ss names no holder of the remote port -- does the "
                             "sshd container have CAP_SYS_PTRACE?")
-            b = start_autossh("sshd-direct", log_b)     # other route: own lock
+            b = start_priestsh("sshd-direct", log_b)     # other route: own lock
 
             # Well past stale_after (3 x 5 s): the live session must survive.
             deadline = time.monotonic() + 30
@@ -635,9 +635,9 @@ class TestTwoCopiesNeverFight:
             wait_until(reverse_tunnel_reachable, timeout=30, interval=2,
                        description="tunnel through the standby")
         finally:
-            stop_autossh(a)
+            stop_priestsh(a)
             if b is not None:
-                stop_autossh(b)
+                stop_priestsh(b)
 
 
 class TestForwardIdleTeardown:
@@ -650,10 +650,10 @@ class TestForwardIdleTeardown:
 
     def test_teardown_of_many_idle_connections_is_fast(self, tmp_path):
         write_ssh_config()
-        log = tmp_path / "autossh.log"
+        log = tmp_path / "priestsh.log"
         # The remote's own sshd is the target: it takes every forwarded
         # connection and then says nothing, so each relay sits idle.
-        proc = start_autossh("toxiproxy", log, mode="forward",
+        proc = start_priestsh("toxiproxy", log, mode="forward",
                              local_port=FORWARD_LOCAL_PORT,
                              remote_port=FORWARD_TARGET_PORT)
         clients = []
@@ -664,7 +664,7 @@ class TestForwardIdleTeardown:
                 clients.append(socket.create_connection(
                     ("127.0.0.1", FORWARD_LOCAL_PORT), timeout=5))
             time.sleep(2)                       # every relay is up and idle
-            took = stop_autossh(proc, timeout=30)
+            took = stop_priestsh(proc, timeout=30)
             text = read_log(log)
             assert took is not None and took < 6, (
                 f"SIGTERM took {took}s with {IDLE_CONNECTIONS} idle connections "
@@ -673,7 +673,7 @@ class TestForwardIdleTeardown:
         finally:
             for client in clients:
                 client.close()
-            stop_autossh(proc)
+            stop_priestsh(proc)
 
 
 class TestForwardRemoteTargetDown:
@@ -690,8 +690,8 @@ class TestForwardRemoteTargetDown:
         if not remote_port_free(FORWARD_DEAD_PORT):
             pytest.skip(f"something listens on {FORWARD_DEAD_PORT} on the sshd "
                         f"container, so it is not a dead target")
-        log = tmp_path / "autossh.log"
-        proc = start_autossh("toxiproxy", log, mode="forward",
+        log = tmp_path / "priestsh.log"
+        proc = start_priestsh("toxiproxy", log, mode="forward",
                              local_port=FORWARD_LOCAL_PORT,
                              remote_port=FORWARD_DEAD_PORT)
         try:
@@ -714,9 +714,9 @@ class TestForwardRemoteTargetDown:
             assert "cannot reach the remote" in text, text[-3000:]
             assert text.count("connecting to host") == 1, (
                 f"the SSH session was re-established\n{text[-3000:]}")
-            assert proc.poll() is None, "autossh process should still be running"
+            assert proc.poll() is None, "priestsh process should still be running"
         finally:
-            stop_autossh(proc)
+            stop_priestsh(proc)
 
 
 class TestLocalServiceDown:
@@ -729,8 +729,8 @@ class TestLocalServiceDown:
     def test_tunnel_stays_up_while_the_local_service_is_down(self, tmp_path):
         assert not tcp_port_open("127.0.0.1", LOCAL_PORT), "something listens on LOCAL_PORT"
         write_ssh_config()
-        log = tmp_path / "autossh.log"
-        proc = start_autossh("toxiproxy", log)
+        log = tmp_path / "priestsh.log"
+        proc = start_priestsh("toxiproxy", log)
         try:
             wait_until(reverse_tunnel_reachable, timeout=45, interval=2,
                        description="remote listener up")
@@ -739,6 +739,6 @@ class TestLocalServiceDown:
             assert "cannot reach the local service" in text, text[-3000:]
             assert text.count("connecting to host") == 1, (
                 f"the SSH session was re-established\n{text[-3000:]}")
-            assert proc.poll() is None, "autossh process should still be running"
+            assert proc.poll() is None, "priestsh process should still be running"
         finally:
-            stop_autossh(proc)
+            stop_priestsh(proc)

@@ -16,7 +16,7 @@ RUN pip install --no-cache-dir \
 
 WORKDIR /app
 
-COPY autossh.py test_integration.py ./
+COPY priestsh.py test_integration.py ./
 
 # Default: run integration tests
 CMD ["pytest", "test_integration.py", "-v", "-x", "--timeout=300"]
