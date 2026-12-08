@@ -578,7 +578,12 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
         there; here it only accepts, and waits in ``select`` with a timeout
         instead of busy-polling every 10 ms. It closes the listener itself, so
         the port is free by the time the teardown's join returns, and nothing
-        ever selects on a descriptor another thread closed."""
+        ever selects on a descriptor another thread closed.
+
+        The listener is non-blocking on purpose: a ``select`` that timed out, or
+        one that reported a connection that was already gone, must not leave
+        this thread asleep in ``accept()`` -- the teardown joins it, and a
+        thread nothing can wake turns a clean stop into a killed process."""
         try:
             while True:
                 try:
@@ -590,6 +595,8 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
                     return
                 try:
                     client, addr = listener.accept()
+                except BlockingIOError:         # nothing pending after all
+                    continue
                 except OSError:
                     return
                 client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -609,6 +616,7 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((local_host, local_port))
         listener.listen(LOCAL_LISTEN_BACKLOG)
+        listener.setblocking(False)
         acceptor = threading.Thread(target=accept_loop, daemon=True,
                                     name="priestsh-forward-accept")
         acceptor.start()

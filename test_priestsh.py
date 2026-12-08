@@ -1304,6 +1304,30 @@ class TestLocalForward:
         cm.__exit__(None, None, None)
         server.close()
 
+    def test_a_teardown_while_the_accept_loop_is_idle_is_prompt(self):
+        # The accept loop must never sleep in accept(): the teardown joins it, so
+        # a thread it cannot wake turns a clean stop into a killed process. Run
+        # the teardown in a thread of its own, so the bug fails here instead of
+        # hanging the suite.
+        port = _refusing_port()
+        transport = _FakeTransport()
+        conn = MagicMock()
+        conn.transport = transport
+        with patch("priestsh.ACCEPT_POLL", 0.05):
+            cm = priestsh.local_forward(conn, port, 8000)
+            cm.__enter__()
+            client = self._client(port)
+            try:
+                assert _wait_for(lambda: transport.calls)
+                time.sleep(0.3)         # its select has timed out several times
+                done = threading.Event()
+                threading.Thread(target=lambda: (cm.__exit__(None, None, None),
+                                                 done.set()), daemon=True).start()
+                assert done.wait(3), ("the teardown never finished: the accept "
+                                      "loop is asleep in accept()")
+            finally:
+                client.close()
+
     def test_teardown_stops_all_relays_together(self):
         # Each idle relay notices its stop flag within 1 s; stopped one by one
         # (fabric) 8 idle relays take ~4 s, together ~1 s.
