@@ -42,11 +42,12 @@ FORWARD_LOCAL_PORT = int(os.environ.get("FORWARD_LOCAL_PORT", "18080"))
 FORWARD_TARGET_PORT = 22
 FORWARD_DEAD_PORT = int(os.environ.get("FORWARD_DEAD_PORT", "19997"))
 # Forward mode on a throttled uplink: the port a sink listens on over there,
-# and the toxic's rate in KiB/s. 512 KiB/s is about 4 Mbit/s, which puts the
-# probe's round trip behind a full channel window at ~3.4 s -- longer than a
-# 2 s bound, shorter than the 10 s one the code uses.
+# and the toxic's rate -- toxiproxy's `rate` is bytes per millisecond, so 512
+# is 512,000 B/s, about 4 Mbit/s. That puts the probe's round trip behind a
+# full channel window at 4.2 s (measured, round-4 repro N): longer than a 2 s
+# bound, shorter than the 10 s one the code uses.
 FORWARD_SINK_PORT = int(os.environ.get("FORWARD_SINK_PORT", "19998"))
-FORWARD_THROTTLE_KIBS = 512
+FORWARD_THROTTLE_KBS = 512
 IDLE_CONNECTIONS = 32
 
 PROXY_NAME = "sshd_proxy"
@@ -460,7 +461,7 @@ class TestBandwidthThrottle:
     too, so the reachability check passed either way.
     """
 
-    def test_bandwidth_throttle(self, tmp_path):
+    def test_bandwidth_throttle(self, local_listener, tmp_path):
         write_ssh_config()
         log = tmp_path / "priestsh.log"
         proc = start_priestsh("toxiproxy", log)
@@ -736,16 +737,31 @@ class TestForwardOnAThrottledUplink:
     queues behind the tunnel's own data: up to a channel window per busy
     channel. So the bound on that wait decides whether a busy link looks dead.
 
-    Measured (round-3 repro J): at 512 KiB/s a full window takes ~3.4 s, so a
-    2 s bound failed the check on the first probe -- and a fired watchdog closes
-    the transport, which turned a slow upload into a session kill. This test is
-    red at 2 s and green at 10 s, which is the pair "prove every fix twice"
-    asks for."""
+    Measured (round-4 repro N, against toxiproxy's own pacing): a full window
+    drains in 4.2 s, so a 2 s bound failed the check on the first probe -- and
+    a fired watchdog closes the transport, which turned a slow upload into a
+    session kill. This test is red at 2 s and green at 10 s, which is the pair
+    "prove every fix twice" asks for. It also counts the bytes and looks for a
+    slow answer in the log, because without the toxic biting this passes at any
+    bound -- a green run has to prove the link was slow."""
 
     def test_an_upload_survives_the_tunnel_check(self, tmp_path):
         write_ssh_config()
-        run_on_sshd(f"nohup sh -c 'nc -lk {FORWARD_SINK_PORT} > /dev/null' "
-                    f">/dev/null 2>&1 &")
+        # The sink has to listen where the forward's remote target is -- on the
+        # sshd, not in this container -- and it must not outlive the test.
+        sink = run_on_sshd(
+            f"nohup nc -lk {FORWARD_SINK_PORT} > /dev/null 2>&1 & echo $!")
+        try:
+            wait_until(lambda: not remote_port_free(FORWARD_SINK_PORT), timeout=30,
+                       interval=1, description="the sink to listen")
+            self._upload_survives(tmp_path)
+        finally:
+            run_on_sshd(f"pkill -f 'nc -lk {FORWARD_SINK_PORT}' || true")
+
+    def _upload_survives(self, tmp_path):
+        """The upload is timed and counted: a green run has to prove the link
+        was slow, or it proves nothing about the bound."""
+        write_ssh_config()
         log = tmp_path / "priestsh.log"
         proc = start_priestsh("toxiproxy", log, mode="forward",
                              local_port=FORWARD_LOCAL_PORT,
@@ -755,15 +771,20 @@ class TestForwardOnAThrottledUplink:
                        timeout=45, interval=2, description="the local listener")
             # Upstream: the upload is what fills the window the probe queues behind.
             toxi_add_toxic("throttle_up", "bandwidth",
-                           attributes={"rate": FORWARD_THROTTLE_KIBS},
+                           attributes={"rate": FORWARD_THROTTLE_KBS},
                            stream="upstream")
             up = socket.create_connection(("127.0.0.1", FORWARD_LOCAL_PORT),
                                           timeout=10)
             up.settimeout(10)
+            sent = 0
+            t_start = time.monotonic()
             try:
-                deadline = time.monotonic() + 50      # > 3 checks at -i 5
+                # Checks are ~19 s apart at -i 5 (3 ticks of 5 s plus the 4.2 s
+                # probe), so 50 s gets two of them.
+                deadline = time.monotonic() + 50
                 while time.monotonic() < deadline:
                     up.sendall(b"u" * 65536)          # raises if the relay was cut
+                    sent += 65536
             except OSError as exc:
                 pytest.fail(f"the upload was cut: {exc!r}\n{read_log(log)[-2000:]}")
             finally:
@@ -776,6 +797,18 @@ class TestForwardOnAThrottledUplink:
             assert "tunnel check failed" not in text, text[-3000:]
             assert "did not finish within" not in text, text[-3000:]
             assert proc.poll() is None, "priestsh exited during the upload"
+
+            # The two things that make this a measurement rather than a green
+            # run: the bytes really went through a 512 KB/s toxic, and a check
+            # really did wait behind that traffic. Without the toxic the probe
+            # answers in milliseconds and this passes at any bound.
+            rate = FORWARD_THROTTLE_KBS * 1000          # toxiproxy: 1 KB = 1000 bytes
+            elapsed = time.monotonic() - t_start
+            assert 0.5 * rate * elapsed < sent < 2 * rate * elapsed, (
+                f"{sent / elapsed / 1e3:.0f} KB/s through a {FORWARD_THROTTLE_KBS} KB/s "
+                f"toxic: the throttle was not on, or the upload stalled")
+            assert "took" in text and "--probe-timeout is" in text, (
+                f"no slow keep-alive answer in the log: the check never queued\n{text[-3000:]}")
         finally:
             stop_priestsh(proc)
 

@@ -1118,6 +1118,28 @@ class TestReverseForward:
         cm.__exit__(None, None, None)
         conn.transport.cancel_port_forward.assert_called_once_with(address="localhost", port=8000)
 
+    def test_a_burst_is_reported_when_the_forward_goes_away(self, caplog):
+        # The same hole as in local_forward: the count left with the limiter.
+        port = _refusing_port()
+        conn, cm, handler = self._open(port)
+        with patch("priestsh.UNREACHABLE_WARN_EVERY", 60.0), \
+                caplog.at_level(logging.WARNING, logger="priestsh"):
+            for _ in range(3):
+                # The local service is down (a refused port), so each of these
+                # connections fails the way a burst of them would. The wait for
+                # the close is what makes the handler's thread run to the point
+                # where it would warn.
+                channel, client = socket.socketpair()
+                handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", port))
+                client.settimeout(3)
+                assert client.recv(1) == b""
+                client.close()
+            cm.__exit__(None, None, None)
+
+        flushed = [r.getMessage() for r in caplog.records if "were dropped" in r.getMessage()]
+        assert len(flushed) == 1, flushed
+        assert "2 more forwarded connections were dropped" in flushed[0], flushed[0]
+
     def test_refused_local_connect_closes_only_that_connection(self, caplog):
         conn, cm, handler = self._open(_refusing_port())
         channel, client = socket.socketpair()
@@ -1435,6 +1457,38 @@ class TestLocalForward:
         took = time.monotonic() - t0
         assert took < 1, f"the teardown waited {took:.1f}s for the accept poll"
 
+    def test_a_burst_is_reported_when_the_forward_goes_away(self, caplog):
+        # R3-6: a burst then a teardown lost the count entirely -- the limiter
+        # leaves with the forward, and the next loud warning is about something
+        # else, or never comes. The flush says how many and over what span, in
+        # wall-clock time, because "in the last 60s" is a lie when the teardown
+        # comes later than that.
+        port = _refusing_port()
+        with patch("priestsh.UNREACHABLE_WARN_EVERY", 60.0), \
+                caplog.at_level(logging.WARNING, logger="priestsh"):
+            _, cm = self._open(port, refuse=True)
+            for _ in range(4):
+                client = self._client(port)
+                assert client.recv(1) == b""
+                client.close()
+            cm.__exit__(None, None, None)
+
+        loud = [r.getMessage() for r in caplog.records
+                if "cannot reach the remote service" in r.getMessage()]
+        flushed = [r.getMessage() for r in caplog.records if "were dropped" in r.getMessage()]
+        assert len(loud) == 1, loud            # the rate limiter did its job
+        assert len(flushed) == 1, flushed
+        # "3 more", not a total: the loud line already counted one of them.
+        assert "3 more forwarded connections were dropped" in flushed[0], flushed[0]
+
+    def test_a_healthy_forward_flushes_nothing(self, caplog):
+        # Nothing was dropped, so the teardown has nothing to say.
+        port = _refusing_port()
+        with caplog.at_level(logging.WARNING, logger="priestsh"):
+            _, cm = self._open(port)
+            cm.__exit__(None, None, None)
+        assert not [r for r in caplog.records if "were dropped" in r.getMessage()], caplog.text
+
     def test_the_next_warning_counts_the_quiet_ones(self, caplog):
         # The warning is rate limited, so without the counter an operator watching
         # a flapping target sees one line an hour and no idea how much failed.
@@ -1459,7 +1513,7 @@ class TestLocalForward:
                 assert _wait_for(lambda: len(warnings()) == 2), warnings()
             finally:
                 cm.__exit__(None, None, None)
-        assert "2 more since the last warning" in warnings()[1], warnings()
+        assert "2 more failures since the last warning" in warnings()[1], warnings()
 
     def test_a_connection_failing_as_the_forward_closes_is_not_a_warning(self, caplog):
         # A recreate closes connections that are mid-open. That is the recreate
@@ -1678,7 +1732,8 @@ class TestAcceptLoopResilience:
         server = _EchoServer()
         conn = MagicMock()
         conn.transport = _FakeTransport(target=("127.0.0.1", server.port))
-        with caplog.at_level(logging.WARNING, logger="priestsh"), \
+        # INFO: the recovery line an operator needs is not a warning.
+        with caplog.at_level(logging.INFO, logger="priestsh"), \
                 patch("priestsh.socket", _FlakySocketModule(_FlakyListener,
                                                             code=errno.EMFILE)):
             cm = priestsh.local_forward(conn, port, 8000)
@@ -1693,8 +1748,14 @@ class TestAcceptLoopResilience:
                 cm.__exit__(None, None, None)
         server.close()
         warnings = [r.getMessage() for r in caplog.records
-                    if "file descriptors" in r.getMessage()]
+                    if "out of file descriptors" in r.getMessage()]
         assert len(warnings) == 1, warnings
+        # R4-3: nothing was dropped here -- the backlog was served as soon as
+        # the descriptors came back -- so the line an operator needs is the
+        # recovery, not a count of failures.
+        assert [r.getMessage() for r in caplog.records
+                if "accepting forwarded connections again" in r.getMessage()], caplog.text
+        assert "accepting forwarded connections again after" in caplog.text, caplog.text
 
     def test_a_set_up_that_fails_leaves_nothing_bound(self):
         # A half-open forward is worse than none: the port stays bound with the
@@ -2352,6 +2413,71 @@ class TestVersionFlag:
 # 17. SshConfigResolver.resolve_proxy (ProxyJump / ProxyCommand)
 # ===================================================================
 
+class TestRateLimitedWarnings:
+    """The limiter behind every per-connection warning. R3-6 added the flush
+    because a burst then a teardown lost the count: the limiter leaves with the
+    forward, and the next loud warning is about something else, or never comes.
+    These pin the flush itself; the two forwards' tests above pin that their
+    teardowns actually call it."""
+
+    def test_a_burst_is_one_warning_and_a_flush(self, caplog):
+        limiter = priestsh.RateLimitedWarnings(60.0)
+        with caplog.at_level(logging.WARNING, logger="priestsh"):
+            limiter.warn("first")
+            for _ in range(4):
+                limiter.warn("suppressed")
+            limiter.flush("forwarded connections")
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert warnings[0] == "first", warnings
+        # "4 more", not a total: the loud line already counted one of them.
+        assert any("4 more forwarded connections were dropped" in w for w in warnings[1:]), warnings
+
+    def test_a_flush_reports_each_count_once(self, caplog):
+        # The count leaves with the flush. A second call must say nothing --
+        # reporting it again reads as a second, longer burst.
+        limiter = priestsh.RateLimitedWarnings(60.0)
+        with caplog.at_level(logging.WARNING, logger="priestsh"):
+            limiter.warn("first")
+            limiter.warn("suppressed")
+            limiter.flush("things")
+            limiter.flush("things")
+            limiter.flush("things")
+        dropped = [r.getMessage() for r in caplog.records if "were dropped" in r.getMessage()]
+        assert len(dropped) == 1, dropped
+
+    def test_a_quiet_run_flushes_nothing(self, caplog):
+        # A teardown after a healthy hour must not report a burst.
+        limiter = priestsh.RateLimitedWarnings(60.0)
+        with caplog.at_level(logging.WARNING, logger="priestsh"):
+            limiter.warn("first")
+            limiter.flush("things")
+        assert not [r for r in caplog.records if "were dropped" in r.getMessage()], caplog.text
+
+    def test_the_span_anchors_the_burst_in_wall_clock_time(self, caplog):
+        # "in the last 60s" is a lie whenever the teardown comes later than the
+        # burst -- a clean exit at 17:00 would report a 09:00 burst as if it had
+        # just happened. A span nobody can tie to the exit is the honest line.
+        limiter = priestsh.RateLimitedWarnings(60.0)
+        with caplog.at_level(logging.WARNING, logger="priestsh"):
+            limiter.warn("first")
+            limiter.warn("suppressed")
+            time.sleep(1.1)
+            limiter.warn("suppressed")
+            limiter.flush("things")
+        dropped = [r.getMessage() for r in caplog.records if "were dropped" in r.getMessage()]
+        assert len(dropped) == 1, dropped
+        assert " between " in dropped[0], dropped[0]
+
+    def test_an_immediate_burst_needs_no_span(self, caplog):
+        limiter = priestsh.RateLimitedWarnings(60.0)
+        with caplog.at_level(logging.WARNING, logger="priestsh"):
+            limiter.warn("first")
+            limiter.warn("suppressed")
+            limiter.flush("things")
+        dropped = [r.getMessage() for r in caplog.records if "were dropped" in r.getMessage()]
+        assert len(dropped) == 1 and " between " not in dropped[0], dropped
+
+
 class TestResolveProxy:
     @patch("priestsh.SshConfigResolver.resolve",
            return_value=("bastion.example", "bob", ["/k"]))
@@ -2446,6 +2572,27 @@ class TestForwardProbeIsEndToEnd:
         def close(self):
             self.closed = True
             self.active = False
+
+    def test_a_slow_answer_is_reported_at_info(self, caplog):
+        # The bound decides whether a busy link looks dead. An answer that took
+        # longer than --probe-timeout is the only warning an operator gets that
+        # the link is nearing it, and it is how the integration test proves a
+        # green run was a throttled one.
+        port = self._listening_port()
+
+        class SlowAnswer(self._Transport):
+            """A remote that replies -- late. That is the busy link."""
+            def global_request(self, kind, data=None, wait=True):
+                time.sleep(0.3)
+                return super().global_request(kind, data, wait)
+
+        conn = MagicMock()
+        conn.transport = SlowAnswer()
+        strategy = ForwardTunnelStrategy(local_port=port, remote_port=80,
+                                         probe_timeout=0.05)
+        with caplog.at_level(logging.INFO, logger="priestsh"):
+            assert strategy.check_health(conn) is True
+        assert "took 0." in caplog.text and "--probe-timeout is" in caplog.text, caplog.text
 
     @staticmethod
     def _listening_port():
@@ -2691,6 +2838,24 @@ class TestRound2Gaps:
         assert not leaked, leaked
         stuck.close()
         server.close()
+
+    def test_reverse_a_gone_transport_is_not_a_warning_either(self, caplog):
+        # The counterpart of the forward's test of the same name: layer 2 in
+        # progress. The connection failed because the transport is gone, not
+        # because the target refused it, so a warning would name the wrong end.
+        conn = MagicMock()
+        conn.transport.is_active.return_value = False
+        cm = real_reverse_forward(conn, 8000, _refusing_port(), local_host="127.0.0.1")
+        cm.__enter__()
+        handler = conn.transport.request_port_forward.call_args.kwargs["handler"]
+        channel, client = socket.socketpair()
+        with caplog.at_level(logging.WARNING, logger="priestsh"):
+            handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))
+            client.settimeout(3)
+            assert client.recv(10) == b""
+            client.close()
+        cm.__exit__(None, None, None)
+        assert "cannot reach the local service" not in caplog.text, caplog.text
 
     def test_reverse_a_connect_failing_after_the_teardown_is_not_a_warning(self, caplog):
         conn = MagicMock()
