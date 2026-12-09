@@ -1,5 +1,6 @@
 """Tests for priestsh.py — persistent SSH tunnel (reverse + forward)."""
 
+import contextlib
 import os
 import re
 import sys
@@ -1066,14 +1067,16 @@ class TestGuardedForward:
         conn = self._conn(None)
         conn.is_connected = False
         tunnel = _make_tunnel()
-        tunnel.main_loop = MagicMock(side_effect=RuntimeError("must not run"))
-        with pytest.raises(SshConnectionFailed, match="before the forward request"):
+        # No tripwire here on purpose: a RuntimeError raised inside the code
+        # under test only works while that code does not catch it, and this code
+        # is built to catch broadly. The recorded call below cannot be swallowed.
+        with raises_exactly(SshConnectionFailed, match="before the forward request"):
             tunnel._serve_tunnel(conn)
         conn.forward_remote.assert_not_called()
 
     def test_refused_on_a_live_connection_is_forward_refused(self):
         conn = self._conn(None, enter_effect=SSHException("TCP forwarding request denied"))
-        with pytest.raises(ForwardRefused, match="refused to listen on port 12345"):
+        with raises_exactly(ForwardRefused, match="refused to listen on port 12345"):
             with GuardedForward(conn, _make_tunnel().strategy):
                 pass
 
@@ -1085,7 +1088,8 @@ class TestGuardedForward:
             conn.is_connected = False
             raise SSHException("TCP forwarding request denied")
         conn.forward_remote.return_value.__enter__.side_effect = die
-        with pytest.raises(SshConnectionFailed, match="died during the forward request"):
+        with raises_exactly(SshConnectionFailed,
+                            match="died during the forward request"):
             with GuardedForward(conn, _make_tunnel().strategy):
                 pass
 
@@ -1184,8 +1188,7 @@ class TestReverseForward:
                 # where it would warn.
                 channel, client = socket.socketpair()
                 handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", port))
-                client.settimeout(3)
-                assert client.recv(1) == b""
+                assert _closed_within(client, "the refused connection", 3) == b""
                 client.close()
             cm.__exit__(None, None, None)
 
@@ -1199,7 +1202,7 @@ class TestReverseForward:
         with caplog.at_level(logging.WARNING, logger="priestsh"):
             handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))   # must not raise
             client.settimeout(3)
-            assert client.recv(10) == b""          # that connection was closed
+            assert _closed_within(client, "that connection", 3) == b""
         assert "cannot reach the local service" in caplog.text
         assert "the tunnel stays up" in caplog.text
         conn.transport.close.assert_not_called()
@@ -1269,8 +1272,7 @@ class TestReverseForward:
         cm.__exit__(None, None, None)
         channel, client = socket.socketpair()
         handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))
-        client.settimeout(3)
-        assert client.recv(10) == b""
+        assert _closed_within(client, "the relayed connection", 3) == b""
         server.close()
 
     def test_reverse_strategy_uses_it_not_fabrics_forward_remote(self):
@@ -1395,7 +1397,7 @@ class TestLocalForward:
         with caplog.at_level(logging.WARNING, logger="priestsh"):
             for _ in range(2):
                 client = self._client(port)
-                assert client.recv(16) == b"", "the client was left hanging"
+                assert _closed_within(client) == b"", "the client was left hanging"
                 assert _listens(port), "the listener stopped accepting"
         warnings = [r for r in caplog.records
                     if "cannot reach the remote" in r.getMessage()]
@@ -1745,6 +1747,55 @@ class TestRelayLifecycle:
         server.close()
 
 
+@contextlib.contextmanager
+def raises_exactly(exc_type, match=None):
+    """pytest.raises(T) re-raises anything that is not a T, so the report shows
+    the wrong exception and the runner cannot tell a kill from a crash. This
+    reports the type that actually came out."""
+    try:
+        yield
+    except BaseException as exc:                    # noqa: BLE001 -- that is the point
+        assert type(exc) is exc_type, f"expected {exc_type.__name__}, got {exc!r}"
+        if match:
+            assert re.search(match, str(exc)), f"{exc!r} does not match {match!r}"
+    else:
+        pytest.fail(f"{exc_type.__name__} was not raised")
+
+
+def _must_not_exit(call, what):
+    """Call something that must not refuse to start. A SystemExit from the code
+    under test is a failure to report, not a crash."""
+    try:
+        return call()
+    except SystemExit as exc:
+        pytest.fail(f"{what} refused to start: {exc}")
+
+
+def _connect(port, what="the forward"):
+    """Connect, and say what a refusal means.
+
+    A refused connection here is not the test's problem: the listener is up, so
+    a refusal means the accept loop ended and closed it. Surfaced bare, it reads
+    as a socket error and the runner has to guess."""
+    try:
+        return socket.create_connection(("127.0.0.1", port), timeout=5)
+    except OSError as exc:
+        pytest.fail(f"{what} stopped accepting: {exc!r}")
+
+
+def _closed_within(sock, what="the connection", within=5):
+    """Read to the end of a connection that must already be closed.
+
+    A bare TimeoutError from the socket's own deadline says the test timed out;
+    this says what was left open, which is the thing the code should have closed."""
+    sock.settimeout(within)
+    try:
+        return sock.recv(16)
+    except (TimeoutError, OSError) as exc:
+        pytest.fail(f"{what} was left open: nothing closed it within {within}s "
+                    f"({exc!r})")
+
+
 class _FlakyListener(socket.socket):
     """A listener whose first ``accept()`` calls fail with ``code``.
 
@@ -1844,8 +1895,8 @@ class TestAcceptLoopResilience:
             cm.__enter__()
             try:
                 for _ in range(errors):     # each of these fails to be accepted
-                    self._client(port).close()
-                client = self._client(port)
+                    _connect(port).close()
+                client = _connect(port)
                 client.sendall(b"ping")
                 try:
                     assert client.recv(10) == b"ping", "the forward stopped accepting"
@@ -2311,7 +2362,10 @@ class TestInstanceLock:
         with patch("priestsh.socket.gethostname", return_value="node-a"):
             a = priestsh.acquire_instance_lock("reverse", "relay", 8000, 8000, lock_dir=str(tmp_path))
         with patch("priestsh.socket.gethostname", return_value="node-b"):
-            b = priestsh.acquire_instance_lock("reverse", "relay", 8000, 8000, lock_dir=str(tmp_path))
+            b = _must_not_exit(
+                lambda: priestsh.acquire_instance_lock("reverse", "relay", 8000, 8000,
+                                                       lock_dir=str(tmp_path)),
+                "a second host on a shared home")
         assert a is not None and b is not None
         a.close()
         b.close()
@@ -3095,7 +3149,7 @@ class TestRound2Gaps:
         with warnings_module.catch_warnings(record=True) as caught:
             warnings_module.simplefilter("always", ResourceWarning)
             gate.set()
-            assert stuck.recv(16) == b""
+            assert _closed_within(stuck, "the late client socket") == b""
             time.sleep(0.5)
             gc.collect()
         leaked = [str(w.message) for w in caught
