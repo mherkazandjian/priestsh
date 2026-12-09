@@ -70,6 +70,58 @@ def _mock_run_result(stdout="", stderr="", return_code=0):
     return result
 
 
+class _TrackedForward:
+    """A forward that remembers whether it was torn down.
+
+    A test that fails before its own ``cm.__exit__(...)`` leaves the generator
+    for the shutdown GC: with ``-x`` the session is already over, the abandoned
+    generator is finalised, and its teardown joins the acceptor thread -- a
+    daemon thread that finalisation has frozen, so the join never returns and
+    the process never exits. The mutant runner then reports a hang and throws
+    away the report.xml that held the real kill."""
+
+    def __init__(self, cm):
+        self._cm = cm
+        self.exited = False
+
+    def __enter__(self):
+        return self._cm.__enter__()
+
+    def __exit__(self, *exc):
+        result = self._cm.__exit__(*exc)
+        self.exited = True
+        return result
+
+
+@pytest.fixture(autouse=True)
+def _torn_down_forwards():
+    """Every forward a test opens is torn down, whether the test passed or not.
+
+    This is not tidiness: an un-exited forward is what turns a clean kill into a
+    120 s hang (see _TrackedForward), and it hides the failure the test was
+    written to report."""
+    live = []
+
+    def track(factory):
+        def wrapper(*args, **kwargs):
+            cm = _TrackedForward(factory(*args, **kwargs))
+            live.append(cm)
+            return cm
+        return wrapper
+
+    with patch.object(priestsh, "local_forward", track(priestsh.local_forward)), \
+            patch.object(sys.modules[__name__], "real_reverse_forward",
+                         track(real_reverse_forward)):
+        yield live
+    for cm in reversed(live):
+        if cm.exited:
+            continue
+        try:
+            cm.__exit__(None, None, None)
+        except Exception:        # a test that failed mid-forward may leave one
+            pass
+
+
 @pytest.fixture(autouse=True)
 def _reverse_forward_via_conn_mock():
     """The orchestration tests drive a mock forward context manager on
@@ -1622,10 +1674,25 @@ class TestRelayLifecycle:
         idle.finished.set()
         idle.start()
         idle.join(2)
+        # In a thread of its own, because the thing under test is a wait that
+        # must not be unbounded: called here directly, a mutant that unbounds it
+        # hangs this test instead of failing it, and a hang is the one verdict
+        # the runner cannot read.
+        done = threading.Event()
+
+        def stop():
+            try:
+                priestsh._stop_relays([idle, stuck])
+            finally:
+                done.set()
+
         t0 = time.monotonic()
         with caplog.at_level(logging.WARNING, logger="priestsh"):
-            priestsh._stop_relays([idle, stuck])
+            threading.Thread(target=stop, daemon=True).start()
+            returned = done.wait(2 * priestsh.RELAY_STOP_TIMEOUT + 2)
         took = time.monotonic() - t0
+        assert returned, ("the teardown never returned: an unbounded join held it "
+                          "on a relay that will not stop")
         assert not stuck.is_alive(), "the stuck relay was left running"
         assert took < 2 * priestsh.RELAY_STOP_TIMEOUT + 2, f"took {took:.1f}s"
         assert "did not stop" in caplog.text, caplog.text
@@ -3086,22 +3153,24 @@ class TestRound2Gaps:
                           side_effect=RuntimeError("cannot start new thread")):
             cm = priestsh.local_forward(conn, port, 8000)
             cm.__enter__()
+            client = socket.create_connection(("127.0.0.1", port), timeout=5)
+            client.settimeout(5)
+            assert closing.wait(5), "the channel was never closed"
+            done = threading.Event()
+            teardown = threading.Thread(
+                target=lambda: (cm.__exit__(None, None, None), done.set()), daemon=True)
+            teardown.start()
             try:
-                client = socket.create_connection(("127.0.0.1", port), timeout=5)
-                client.settimeout(5)
-                assert closing.wait(5), "the channel was never closed"
-                done = threading.Event()
-                threading.Thread(
-                    target=lambda: (cm.__exit__(None, None, None), done.set()),
-                    daemon=True).start()
-                try:
-                    assert done.wait(2), ("the teardown waited for a close that was "
-                                          "still waiting: it runs under the lock")
-                finally:
-                    release.set()
-                    client.close()
+                assert done.wait(2), ("the teardown waited for a close that was "
+                                      "still waiting: it runs under the lock")
             finally:
-                cm.__exit__(None, None, None)
+                # Release the stalled close and let the teardown finish before
+                # anything else touches the generator: a second __exit__ on a
+                # contextmanager that is still running raises ValueError, and
+                # that would bury the assertion above it.
+                release.set()
+                client.close()
+                teardown.join(5)
 
 
 class TestReviewRound3Gaps:
