@@ -445,8 +445,15 @@ class TestForwardStrategyPreflightBind:
             strategy = ForwardTunnelStrategy(local_port=port, remote_port=80)
             conn = MagicMock()
             with patch("priestsh.local_forward") as forward:
-                strategy.open(conn)   # must not raise
-            forward.assert_called_once()
+                try:
+                    strategy.open(conn)
+                except OSError as exc:
+                    pytest.fail(
+                        f"the preflight refused a TIME-WAIT port ({exc!r}): without "
+                        f"SO_REUSEADDR a reconnect becomes an outage for the life "
+                        f"of the socket")
+                else:
+                    forward.assert_called_once()
         finally:
             client.close()
 
@@ -849,7 +856,7 @@ class TestFreeRemotePortEachSession:
 
     def test_frees_port_on_session_connection_after_open_before_forward(self):
         events, conns = self._run(_make_tunnel(), KeyboardInterrupt)
-        c1, = conns   # exactly one login: the cleanup used the session's own
+        c1 = only(conns, "logins: the cleanup must use the session's own")
         # stale_after = STALE_AFTER_KEEPALIVES (3) x keep_alive_interval (10)
         assert events == [("open", c1), ("free", c1, 12345, 30), ("forward", c1)]
 
@@ -903,6 +910,8 @@ class TestFreeRemotePortEachSession:
              patch("priestsh.time.sleep"):
             with pytest.raises(KeyboardInterrupt):
                 tunnel.create_tunnel()
+        assert len(conns) == 2, (
+            f"expected a reconnect after the lost link, got {len(conns)} connection(s)")
         c1, c2 = conns
         c1.forward_remote.assert_not_called()
         c2.forward_remote.assert_called_once()
@@ -924,9 +933,9 @@ class TestFreeRemotePortEachSession:
             raise SSHException("Channel closed.")
         conn.run.side_effect = hang
         with patch("priestsh.REMOTE_COMMAND_TIMEOUT", 0.02), patch("priestsh.REPLY_TIMEOUT", 0.03):
-            with pytest.raises(SshConnectionFailed, match="did not finish"):
+            with raises_exactly(SshConnectionFailed, match="did not finish"):
                 _cleanup().port_holders(conn)
-            with pytest.raises(SshConnectionFailed, match="gone"):
+            with raises_exactly(SshConnectionFailed, match="gone"):
                 _cleanup().port_holders(conn)     # never on a closed transport
         conn.run.assert_called_once()
 
@@ -1046,7 +1055,7 @@ class TestGuardedForward:
         conn = self._conn(RuntimeError("tunnel thread died"))
         tunnel = _make_tunnel()
         tunnel.main_loop = MagicMock(side_effect=SystemExit(0))
-        with pytest.raises(SystemExit):
+        with raises_exactly(SystemExit):
             tunnel._serve_tunnel(conn)
 
     def test_recreate_refuses_a_closed_transport(self, caplog):
@@ -1067,11 +1076,17 @@ class TestGuardedForward:
         conn = self._conn(None)
         conn.is_connected = False
         tunnel = _make_tunnel()
-        # No tripwire here on purpose: a RuntimeError raised inside the code
-        # under test only works while that code does not catch it, and this code
-        # is built to catch broadly. The recorded call below cannot be swallowed.
+        # Not a RuntimeError tripwire: one raised inside the code under test only
+        # works while that code does not catch it, and this code is built to catch
+        # broadly -- without the tripwire the mutant falls into the run-forever
+        # loop and the test hangs. KeyboardInterrupt is the exception this code
+        # promises not to catch, so it gets out and the recorded call says what
+        # happened.
+        ran = []
+        tunnel.main_loop = MagicMock(side_effect=lambda *a, **k: ran.append(1))
         with raises_exactly(SshConnectionFailed, match="before the forward request"):
             tunnel._serve_tunnel(conn)
+        assert not ran, f"the forward ran on a connection that was already gone: {ran}"
         conn.forward_remote.assert_not_called()
 
     def test_refused_on_a_live_connection_is_forward_refused(self):
@@ -1477,7 +1492,7 @@ class TestLocalForward:
         assert _wait_for(lambda: transport.calls)
         cm.__exit__(None, None, None)          # torn down while it is opening
         gate.set()
-        assert stuck.recv(16) == b"", "a relay was started after the teardown"
+        assert _closed_within(stuck, "a relay started after the teardown") == b""
         server.close()
 
     def test_a_client_arriving_after_an_idle_poll_is_served(self):
@@ -1771,6 +1786,13 @@ def _must_not_exit(call, what):
         pytest.fail(f"{what} refused to start: {exc}")
 
 
+def only(seq, what):
+    """The one element of ``seq``. Written as an unpack it fails with ValueError,
+    which says nothing about what the code did."""
+    assert len(seq) == 1, f"{what}: expected exactly one, got {len(seq)}: {seq!r}"
+    return seq[0]
+
+
 def _connect(port, what="the forward"):
     """Connect, and say what a refusal means.
 
@@ -1926,8 +1948,8 @@ class TestAcceptLoopResilience:
             cm = priestsh.local_forward(conn, port, 8000)
             cm.__enter__()
             try:
-                self._client(port).close()
-                client = self._client(port)
+                _connect(port).close()
+                client = _connect(port)
                 client.sendall(b"ping")
                 assert client.recv(10) == b"ping", "the forward stopped accepting"
                 client.close()
