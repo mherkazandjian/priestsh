@@ -1,6 +1,7 @@
 """Tests for priestsh.py — persistent SSH tunnel (reverse + forward)."""
 
 import os
+import re
 import sys
 import time
 import socket
@@ -1138,7 +1139,7 @@ class TestReverseForward:
 
         flushed = [r.getMessage() for r in caplog.records if "were dropped" in r.getMessage()]
         assert len(flushed) == 1, flushed
-        assert "2 more forwarded connections were dropped" in flushed[0], flushed[0]
+        assert "2 more forwarded connections (the local service is unreachable) were dropped" in flushed[0], flushed[0]
 
     def test_refused_local_connect_closes_only_that_connection(self, caplog):
         conn, cm, handler = self._open(_refusing_port())
@@ -1255,9 +1256,11 @@ class _FakeTransport:
     only needs fileno/recv/sendall/close, so a socket passes for a channel --
     and records how it was asked to open one."""
 
-    def __init__(self, target=None, refuse=False, slow_first=False, channel=None):
+    def __init__(self, target=None, refuse=False, slow_first=False, channel=None,
+                 refuse_flag=False):
         self.target = target            # where a channel is connected to
         self.refuse = refuse            # the remote refuses (target down)
+        self.refuse_flag = refuse_flag  # the test flips this mid-forward
         self.slow_first = slow_first    # the first open waits for ``gate``
         self.channel = channel          # a channel object of the test's own
         self.gate = None
@@ -1272,7 +1275,7 @@ class _FakeTransport:
         self.calls.append((kind, dest_addr, src_addr, timeout))
         if self.slow_first and len(self.calls) == 1:
             assert self.gate.wait(5), "the test never released the open"
-        if self.refuse:
+        if self.refuse or self.refuse_flag:
             raise SSHException("channel open failure: connect failed")
         if self.channel is not None:
             return self.channel
@@ -1479,7 +1482,42 @@ class TestLocalForward:
         assert len(loud) == 1, loud            # the rate limiter did its job
         assert len(flushed) == 1, flushed
         # "3 more", not a total: the loud line already counted one of them.
-        assert "3 more forwarded connections were dropped" in flushed[0], flushed[0]
+        assert "3 more forwarded connections (the remote refused) were dropped" in flushed[0], flushed[0]
+
+    def test_two_causes_are_not_one_silenced_warning(self, caplog):
+        # One limiter shared by both causes would let a thread-exhaustion
+        # warning silence a target-down warning for 60 s, and nothing would say
+        # so. Each cause gets its own limiter and its own word in the flush.
+        port = _refusing_port()
+        server = _EchoServer()
+        conn = MagicMock()
+        conn.transport = _FakeTransport(target=("127.0.0.1", server.port))
+        with caplog.at_level(logging.WARNING, logger="priestsh"), \
+                patch("priestsh.UNREACHABLE_WARN_EVERY", 60.0):
+            cm = priestsh.local_forward(conn, port, 8000)
+            cm.__enter__()
+            try:
+                with patch.object(priestsh.Tunnel, "start",
+                                  side_effect=RuntimeError("no thread")):
+                    for _ in range(2):              # one loud, one swallowed
+                        first = self._client(port)
+                        assert first.recv(1) == b""
+                        first.close()
+                conn.transport.refuse_flag = True   # the remote refuses now
+                for _ in range(2):
+                    second = self._client(port)
+                    assert second.recv(1) == b""
+                    second.close()
+            finally:
+                cm.__exit__(None, None, None)
+        server.close()
+        loud = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any("cannot reach the remote service" in m for m in loud), loud
+        assert any("cannot serve a forwarded connection" in m for m in loud), loud
+        # ... and the flush names which was which.
+        dropped = [m for m in loud if "were dropped" in m]
+        assert len(dropped) == 2, dropped
+        assert len({m.split("were dropped")[0] for m in dropped}) == 2, dropped
 
     def test_a_healthy_forward_flushes_nothing(self, caplog):
         # Nothing was dropped, so the teardown has nothing to say.
@@ -1647,14 +1685,45 @@ class _FlakyListener(socket.socket):
     connections stay queued and the loop can be seen serving them afterwards.
     """
 
-    def __init__(self, *args, code=errno.ECONNABORTED, **kwargs):
+    def __init__(self, *args, code=errno.ECONNABORTED, fail_times=1, **kwargs):
         super().__init__(*args, **kwargs)
         self.code = code
+        self.fail_times = fail_times
         self.failures = 0
 
     def accept(self):
-        if self.failures < 1:
+        if self.failures < self.fail_times:
             self.failures += 1
+            raise OSError(self.code, os.strerror(self.code))
+        return super().accept()
+
+
+class _TwoEpisodeListener(_FlakyListener):
+    """Two shortages in one rate-limit window, each ending before the next
+    begins: fail, serve, fail, serve, then normal. That is what a flapping
+    descriptor limit looks like from the accept loop."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, fail_times=0, **kwargs)
+        self.round = 0
+
+    def accept(self):
+        self.round += 1
+        if self.round in (1, 3):
+            raise OSError(self.code, os.strerror(self.code))
+        return super().accept()
+
+
+class _HeldEmfileListener(_FlakyListener):
+    """Every accept fails until the test releases it, so an episode has a
+    duration the recovery line can report."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, fail_times=0, **kwargs)
+        self.release = threading.Event()
+
+    def accept(self):
+        if not self.release.is_set():
             raise OSError(self.code, os.strerror(self.code))
         return super().accept()
 
@@ -1753,9 +1822,74 @@ class TestAcceptLoopResilience:
         # R4-3: nothing was dropped here -- the backlog was served as soon as
         # the descriptors came back -- so the line an operator needs is the
         # recovery, not a count of failures.
-        assert [r.getMessage() for r in caplog.records
-                if "accepting forwarded connections again" in r.getMessage()], caplog.text
+        recovered = [r.getMessage() for r in caplog.records
+                     if "accepting forwarded connections again" in r.getMessage()]
+        assert len(recovered) == 1, recovered
         assert "accepting forwarded connections again after" in caplog.text, caplog.text
+
+    def test_the_recovery_line_says_how_long_the_descriptors_were_gone(self, caplog):
+        # A shortage that ends says so once, with the time it lasted. Without the
+        # re-arm every accepted connection afterwards would log the line with a
+        # growing N; without the clock it would report the last back-off round.
+        port = _refusing_port()
+        server = _EchoServer()
+        conn = MagicMock()
+        conn.transport = _FakeTransport(target=("127.0.0.1", server.port))
+        module = _FlakySocketModule(_HeldEmfileListener, code=errno.EMFILE)
+        with caplog.at_level(logging.INFO, logger="priestsh"), \
+                patch("priestsh.socket", module):
+            cm = priestsh.local_forward(conn, port, 8000)
+            cm.__enter__()
+            try:
+                held = module.made[0]
+                client = self._client(port)
+                time.sleep(2.5)            # two back-off rounds, descriptors gone
+                held.release.set()
+                client.sendall(b"ping")
+                assert client.recv(10) == b"ping"
+                client.close()
+                second = self._client(port)
+                second.sendall(b"ping")
+                assert second.recv(10) == b"ping"
+                second.close()
+            finally:
+                cm.__exit__(None, None, None)
+        server.close()
+        recovered = [r.getMessage() for r in caplog.records
+                     if "accepting forwarded connections again" in r.getMessage()]
+        assert len(recovered) == 1, recovered        # the second client adds none
+        held = float(re.search(r"after (\d+)s", recovered[0]).group(1))
+        assert held >= 2, f"the recovery reported {held}s: the clock did not cover the episode"
+
+    def test_a_shortage_that_was_not_reported_says_nothing_on_stderr(self, caplog):
+        # R5-3: INFO is on stderr too. Eight short shortages under a connection
+        # storm would otherwise be eight lines, against one warning.
+        port = _refusing_port()
+        server = _EchoServer()
+        conn = MagicMock()
+        conn.transport = _FakeTransport(target=("127.0.0.1", server.port))
+        with caplog.at_level(logging.DEBUG, logger="priestsh"), \
+                patch("priestsh.UNREACHABLE_WARN_EVERY", 60.0), \
+                patch("priestsh.socket", _FlakySocketModule(
+                    _TwoEpisodeListener, code=errno.EMFILE)):
+            cm = priestsh.local_forward(conn, port, 8000)
+            cm.__enter__()
+            try:
+                for _ in range(2):
+                    client = self._client(port)
+                    client.sendall(b"ping")
+                    assert client.recv(10) == b"ping"
+                    client.close()
+            finally:
+                cm.__exit__(None, None, None)
+        server.close()
+        loud = [r for r in caplog.records
+                if "out of file descriptors" in r.getMessage() and r.levelno == logging.WARNING]
+        recovered = [r for r in caplog.records
+                     if "accepting forwarded connections again" in r.getMessage()
+                     and r.levelno >= logging.INFO]
+        assert len(loud) == 1, [r.getMessage() for r in caplog.records]
+        assert len(recovered) == 1, recovered     # the second episode is quiet
 
     def test_a_set_up_that_fails_leaves_nothing_bound(self):
         # A half-open forward is worse than none: the port stays bound with the
@@ -2453,6 +2587,28 @@ class TestRateLimitedWarnings:
             limiter.flush("things")
         assert not [r for r in caplog.records if "were dropped" in r.getMessage()], caplog.text
 
+    def test_a_second_burst_is_not_reported_with_the_first_span(self, caplog):
+        # The loud warning has to clear the span, or the next flush reports a
+        # range that starts at the *previous* burst: "between 09:00:03 and
+        # 12:00:40" for a burst that ran 12:00:05-12:00:40. That is exactly the
+        # misattribution the span was added to stop.
+        # 0.5 s, so the third warning is loud again after the sleep; at 60 s it
+        # would just be swallowed and there would be no reset to test.
+        limiter = priestsh.RateLimitedWarnings(0.5)
+        with caplog.at_level(logging.WARNING, logger="priestsh"):
+            limiter.warn("first")
+            limiter.warn("suppressed")          # burst one, at T1
+            time.sleep(1.2)
+            limiter.warn("loud again")          # a new window; must clear the span
+            limiter.warn("suppressed")          # one event: no span to show
+            limiter.flush("things")
+        dropped = [r.getMessage() for r in caplog.records if "were dropped" in r.getMessage()]
+        assert len(dropped) == 1, dropped
+        # A span left over from burst one would read "between T1 and now" -- 1.2 s
+        # apart, a range that belongs to a burst which ended before the last
+        # warning. One event has no span; that absence is what the reset buys.
+        assert " between " not in dropped[0], dropped[0]
+
     def test_the_span_anchors_the_burst_in_wall_clock_time(self, caplog):
         # "in the last 60s" is a lie whenever the teardown comes later than the
         # burst -- a clean exit at 17:00 would report a 09:00 burst as if it had
@@ -2467,6 +2623,9 @@ class TestRateLimitedWarnings:
         dropped = [r.getMessage() for r in caplog.records if "were dropped" in r.getMessage()]
         assert len(dropped) == 1, dropped
         assert " between " in dropped[0], dropped[0]
+        # The date is part of it: this tool's sessions live for days, and a burst
+        # on Monday flushed at Friday's teardown must not read as a Friday burst.
+        assert re.search(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", dropped[0]), dropped[0]
 
     def test_an_immediate_burst_needs_no_span(self, caplog):
         limiter = priestsh.RateLimitedWarnings(60.0)
@@ -2572,6 +2731,46 @@ class TestForwardProbeIsEndToEnd:
         def close(self):
             self.closed = True
             self.active = False
+
+    def test_a_remote_that_never_answers_is_not_reported_as_slow(self, caplog):
+        # paramiko's global_request(wait=True) *returns None* when the transport
+        # goes away; it does not raise. Without the is_active() term the log says
+        # "did not finish within 3s" and then, on the next line, "took 3.0s".
+        port = self._listening_port()
+
+        class Silent(self._Transport):
+            def global_request(self, kind, data=None, wait=True):
+                # What paramiko does when the peer stops answering: return None
+                # once the transport is gone, after the bound expires.
+                for _ in range(10):
+                    if not self.is_active():
+                        return None
+                    time.sleep(0.05)
+                self.close()
+                return None
+
+        conn = MagicMock()
+        conn.transport = Silent()
+        strategy = ForwardTunnelStrategy(local_port=port, remote_port=80,
+                                         probe_timeout=0.2)
+        with patch("priestsh.REPLY_TIMEOUT", 0.5), \
+                caplog.at_level(logging.INFO, logger="priestsh"):
+            assert strategy.check_health(conn) is False
+        assert "took" not in caplog.text, caplog.text
+
+    def test_an_answer_within_the_probe_timeout_is_not_reported(self, caplog):
+        # The negative partner: a healthy link must not print the line at all.
+        # Reporting every answer would be one INFO line per check forever -- at
+        # the defaults, 2,880 a day -- and it would make the integration test's
+        # "a slow answer was seen" true of an inert link.
+        port = self._listening_port()
+        conn = MagicMock()
+        conn.transport = self._Transport()
+        strategy = ForwardTunnelStrategy(local_port=port, remote_port=80,
+                                         probe_timeout=30)
+        with caplog.at_level(logging.INFO, logger="priestsh"):
+            assert strategy.check_health(conn) is True
+        assert "took" not in caplog.text, caplog.text
 
     def test_a_slow_answer_is_reported_at_info(self, caplog):
         # The bound decides whether a busy link looks dead. An answer that took

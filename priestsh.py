@@ -470,8 +470,9 @@ def reverse_forward(conn, remote_port, local_port, local_host="localhost"):
             state["closed"] = True
             live = list(tunnels)
         _stop_relays(live)
-        connect_failed.flush("forwarded connections")
-        unreachable_limiter.flush("forwarded connections")
+        connect_failed.flush("forwarded connections (no worker thread)")
+        unreachable_limiter.flush("forwarded connections (the local service is "
+                                  "unreachable)")
         transport.cancel_port_forward(address="localhost", port=remote_port)
 
 
@@ -553,12 +554,13 @@ class RateLimitedWarnings:
                 self._first = wall if self._first is None else self._first
                 self._last = wall
                 logger.debug("%s (suppressed)", message)
-                return
+                return False           # swallowed: the file log has it
             quiet, first, last = self._quiet, self._first, self._last
             self._warned, self._quiet, self._first, self._last = now, 0, None, None
             what = message
         more = f"; {quiet} more failures since the last warning" if quiet else ""
         logger.warning("%s%s", what, more)
+        return True            # this failure reached stderr
 
     def flush(self, what="failures"):
         """Report a burst that has ended, or nothing if there was none."""
@@ -570,8 +572,9 @@ class RateLimitedWarnings:
         # "N more", never a total: the loud warning already said one of them.
         span = ""
         if first is not None and last is not None and last - first >= 1:
-            span = (f" between {time.strftime('%H:%M:%S', time.localtime(first))}"
-                    f" and {time.strftime('%H:%M:%S', time.localtime(last))}")
+            fmt = "%Y-%m-%d %H:%M:%S"
+            span = (f" between {time.strftime(fmt, time.localtime(first))}"
+                    f" and {time.strftime(fmt, time.localtime(last))}")
         logger.warning("%d more %s were dropped%s", quiet, what, span)
 
 
@@ -700,7 +703,7 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
     transport = conn.transport
     lock = threading.Lock()
     tunnels = []
-    state = {"closed": False, "no_fd_since": None}
+    state = {"closed": False, "no_fd_since": None, "no_fd_loud": False}
     serve_failed = RateLimitedWarnings(UNREACHABLE_WARN_EVERY)
     fd_exhausted = RateLimitedWarnings(UNREACHABLE_WARN_EVERY)
     unreachable_limiter = RateLimitedWarnings(UNREACHABLE_WARN_EVERY)
@@ -796,7 +799,7 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
                     if code in (errno.EMFILE, errno.ENFILE):
                         if state["no_fd_since"] is None:
                             state["no_fd_since"] = time.monotonic()
-                            fd_exhausted.warn(
+                            state["no_fd_loud"] = fd_exhausted.warn(
                                 f"out of file descriptors; retrying the "
                                 f"forwarded connections: {exc}")
                         # The backlog stays full while the descriptors are gone,
@@ -808,12 +811,15 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
                     return
                 if state["no_fd_since"] is not None:
                     # Nothing was lost: the backlog was served as soon as the
-                    # descriptors came back. Say so, rather than counting these
-                    # back-off rounds as dropped connections.
-                    logger.info("accepting forwarded connections again after "
-                                "%.0fs without file descriptors",
-                                time.monotonic() - state["no_fd_since"])
-                    state["no_fd_since"] = None
+                    # descriptors came back. Only an episode that was *reported*
+                    # gets a line here -- INFO goes to stderr like a warning
+                    # does, and a shortage that flaps under a connection storm
+                    # would otherwise put one line a second on the journal.
+                    took = time.monotonic() - state["no_fd_since"]
+                    loud, state["no_fd_since"] = state["no_fd_loud"], None
+                    logger.log(logging.INFO if loud else logging.DEBUG,
+                               "accepting forwarded connections again after %.0fs "
+                               "without file descriptors", took)
                 client.setblocking(True)     # see the note in the comment below
                 try:
                     client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -868,8 +874,8 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
         wake_w.close()
         _stop_relays(live)
         # A burst that ended is reported here, while the count still exists.
-        serve_failed.flush("forwarded connections")
-        unreachable_limiter.flush("forwarded connections")
+        serve_failed.flush("forwarded connections (no worker thread)")
+        unreachable_limiter.flush("forwarded connections (the remote refused)")
 
 
 class ForwardTunnelStrategy(TunnelStrategy):
@@ -949,16 +955,25 @@ class ForwardTunnelStrategy(TunnelStrategy):
         # per busy channel -- so a 2 s bound cut every upload on an uplink below
         # about 7 Mbit/s at its first check, and a fired watchdog closes the
         # transport, which made that a session kill rather than a failed check.
-        took = time.monotonic()
+        started = time.monotonic()
         with TransportWatchdog(conn, max(REPLY_TIMEOUT, self.probe_timeout),
                                "the remote's answer to a keep-alive request"):
             try:
                 transport.global_request("keepalive@openssh.com", wait=True)
             except Exception as exc:
-                logger.debug("the remote did not answer a keep-alive request: %s", exc)
+                # A failed check is explained by the watchdog's WARNING or by
+                # layer 2's reconnect -- never by an "answer" line, so this says
+                # how long it waited and nothing more.
+                logger.debug("the remote did not answer a keep-alive request in "
+                             "%.1fs: %s", time.monotonic() - started, exc)
                 return False
-        took = time.monotonic() - took
-        if took > self.probe_timeout:
+        took = time.monotonic() - started
+        # ``is_active()`` and not just "no exception": paramiko's
+        # ``global_request(wait=True)`` *returns None* once the transport is
+        # gone (transport.py's wait loop returns when ``active`` goes false), so
+        # a dead remote would otherwise log "took 3.0s" on the line after the
+        # watchdog said it never answered.
+        if took > self.probe_timeout and transport.is_active():
             # The link is nearing the bound that would decide it is dead. Worth
             # an INFO line for whoever is watching a slow uplink; it is also how
             # the integration test proves a green run was a *throttled* run.

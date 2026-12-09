@@ -24,6 +24,11 @@ import subprocess
 import pytest
 import requests
 
+# The two bounds the forward's check is judged against, imported rather than
+# repeated: a slow answer must outlast the probe's own clock and beat the bound
+# that decides the session is dead.
+from priestsh import PROBE_TIMEOUT, REPLY_TIMEOUT
+
 # ---------------------------------------------------------------------------
 # Configuration from environment
 # ---------------------------------------------------------------------------
@@ -807,8 +812,19 @@ class TestForwardOnAThrottledUplink:
             assert 0.5 * rate * elapsed < sent < 2 * rate * elapsed, (
                 f"{sent / elapsed / 1e3:.0f} KB/s through a {FORWARD_THROTTLE_KBS} KB/s "
                 f"toxic: the throttle was not on, or the upload stalled")
-            assert "took" in text and "--probe-timeout is" in text, (
-                f"no slow keep-alive answer in the log: the check never queued\n{text[-3000:]}")
+            # ... and the answer really was slow, in numbers rather than wording:
+            # a build that logged every answer as slow would satisfy a
+            # "took" substring check, and in production that is one INFO line per
+            # check on a healthy link -- 2,880 a day at the defaults.
+            slow = [float(x) for x in
+                    re.findall(r"keep-alive request took ([\d.]+)s", text)]
+            assert slow and max(slow) > PROBE_TIMEOUT, (
+                f"no keep-alive answer outlasted the {PROBE_TIMEOUT}s probe bound "
+                f"(slowest: {max(slow) if slow else None}): the check never queued\n"
+                f"{text[-3000:]}")
+            assert max(slow) < REPLY_TIMEOUT, (
+                f"the slowest answer took {max(slow)}s, against a {REPLY_TIMEOUT}s "
+                f"bound: the margin is gone\n{text[-3000:]}")
         finally:
             stop_priestsh(proc)
 
