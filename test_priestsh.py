@@ -447,7 +447,7 @@ class TestForwardStrategyPreflightBind:
             with patch("priestsh.local_forward") as forward:
                 try:
                     strategy.open(conn)
-                except OSError as exc:
+                except (OSError, RuntimeError) as exc:
                     pytest.fail(
                         f"the preflight refused a TIME-WAIT port ({exc!r}): without "
                         f"SO_REUSEADDR a reconnect becomes an outage for the life "
@@ -1083,7 +1083,12 @@ class TestGuardedForward:
         # promises not to catch, so it gets out and the recorded call says what
         # happened.
         ran = []
-        tunnel.main_loop = MagicMock(side_effect=lambda *a, **k: ran.append(1))
+
+        def loop(*args, **kwargs):
+            ran.append(1)
+            raise KeyboardInterrupt     # the one exception this code must not catch
+
+        tunnel.main_loop = MagicMock(side_effect=loop)
         with raises_exactly(SshConnectionFailed, match="before the forward request"):
             tunnel._serve_tunnel(conn)
         assert not ran, f"the forward ran on a connection that was already gone: {ran}"
@@ -1570,12 +1575,12 @@ class TestLocalForward:
                                   side_effect=RuntimeError("no thread")):
                     for _ in range(2):              # one loud, one swallowed
                         first = self._client(port)
-                        assert first.recv(1) == b""
+                        assert _closed_within(first, "the connection with no worker") == b""
                         first.close()
                 conn.transport.refuse_flag = True   # the remote refuses now
                 for _ in range(2):
                     second = self._client(port)
-                    assert second.recv(1) == b""
+                    assert _closed_within(second, "the refused connection") == b""
                     second.close()
             finally:
                 cm.__exit__(None, None, None)
