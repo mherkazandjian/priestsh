@@ -1,0 +1,19 @@
+FROM python:3.12-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        openssh-client \
+        netcat-openbsd \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Installed before the source, so a code change does not reinstall anything.
+COPY requirements.txt requirements-dev.txt ./
+RUN pip install --no-cache-dir -r requirements-dev.txt
+
+COPY priestsh.py test_integration.py ./
+
+# Default: run integration tests. No -x: it stops at the first failure and the
+# rest of the suite is what says whether the fault is one thing or several.
+CMD ["pytest", "test_integration.py", "-v", "--timeout=300"]

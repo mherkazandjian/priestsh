@@ -1,4 +1,4 @@
-# autossh
+# priestsh
 
 A Python script that creates and maintains a persistent SSH tunnel —
 **reverse by default, or forward with `-m forward`**. It survives network
@@ -8,7 +8,7 @@ with exponential backoff.
 ## How it works
 
 1. Parses CLI arguments and reads `~/.ssh/config` (including `~/.ssh/config.d/*`).
-2. Takes a per-tunnel lock in `~/.local/state/autossh/`, so a second copy of the
+2. Takes a per-tunnel lock in `~/.local/state/priestsh/`, so a second copy of the
    same tunnel on the same host is refused (it exits naming the first's pid).
 3. Opens an SSH connection via [Fabric](https://www.fabfile.org/).
 4. Reverse mode, on that connection and before asking for the forward: frees
@@ -22,8 +22,10 @@ with exponential backoff.
    as a standby. Done on every (re)connect.
 5. Establishes the port-forward. Reverse: traffic arriving at `<remote_port>`
    on the remote host is forwarded to `<local_port>` on the local machine.
-   While the local service is down (e.g. restarting), each such connection is
-   closed, but the tunnel itself stays up.
+   Forward: traffic arriving at `<local_port>` here is forwarded to
+   `<remote_port>` on the remote host. In both directions a connection whose
+   other end is down (a restarting local service, a stopped remote target)
+   is closed on its own — the tunnel itself stays up.
 6. Sends a periodic transport-level keep-alive (an `SSH_MSG_IGNORE` — no remote
    command, so it never opens a PAM session on the remote) to keep the link
    warm and surface a dead connection.
@@ -45,7 +47,7 @@ with exponential backoff.
 
 - Python 3.9+ on Linux/Unix (current paramiko requires 3.9; **3.12** is the
   tested baseline)
-- `pip install fabric paramiko invoke`
+- `pip install -r requirements.txt`
 - Reverse mode's stale-session cleanup needs passwordless `sudo` for `ss` on the
   remote (it runs `sudo -n`, which never prompts). Without it the cleanup is
   skipped with a warning, and a reconnect after a silent drop waits until the
@@ -67,16 +69,16 @@ make install
 
 ```bash
 # minimal (reverse)
-python autossh.py -H my.server.org -l 22 -r 12345
+python priestsh.py -H my.server.org -l 22 -r 12345
 
 # all options (reverse)
-python autossh.py -H my.server.org -u alice -l 22 -r 12345 -i 5 -c 3 -g 30
+python priestsh.py -H my.server.org -u alice -l 22 -r 12345 -i 5 -c 3 -g 30
 
 # forward tunnel (ssh -L)
-python autossh.py -m forward -H my.server.org -l 8080 -r 80
+python priestsh.py -m forward -H my.server.org -l 8080 -r 80
 
 # print version and exit
-python autossh.py --version
+python priestsh.py --version
 ```
 
 | Flag | Long form | Default | Description |
@@ -91,7 +93,24 @@ python autossh.py --version
 | `-g` | `--gate-time` | `30` | Min seconds a session must stay up before the backoff resets (anti fast-flap) |
 | `-V` | `--version` | | Print version (git describe / `sha256`) and exit |
 
-Logs are written to `~/.local/log/autossh.log` (DEBUG) and stderr (INFO).
+Logs are written to `~/.local/log/priestsh.log` (DEBUG) and stderr (INFO).
+
+### Upgrading from `autossh.py`
+
+The tool was renamed, and with it the paths it writes to:
+
+| | before | now |
+|---|---|---|
+| script | `autossh.py` | `priestsh.py` |
+| lock dir | `~/.local/state/autossh/` | `~/.local/state/priestsh/` |
+| log file | `~/.local/log/autossh.log` | `~/.local/log/priestsh.log` |
+
+Stop and disable the old unit before starting the new one: the lock is named per
+tunnel, so two copies of the *same* tunnel exclude each other only while they run
+the same code. In reverse mode a mismatched pair is harmless (the second waits as
+a standby), but in forward mode the second copy cannot bind the port and retries
+on its backoff. The old lock dir and log can be deleted once nothing writes them;
+anything tailing `autossh.log` must be pointed at the new file.
 
 ## Running tests
 
@@ -101,7 +120,7 @@ Logs are written to `~/.local/log/autossh.log` (DEBUG) and stderr (INFO).
 make test
 ```
 
-Runs `test_autossh.py` with pytest. No SSH connection required — all network
+Runs `test_priestsh.py` with pytest. No SSH connection required — all network
 calls are mocked.
 
 ### Integration tests (Docker)
@@ -112,7 +131,7 @@ The integration suite spins up three containers:
 |-----------|------|
 | `sshd` | OpenSSH server (Alpine) — generates a fresh keypair on first start |
 | `toxiproxy` | Network fault injector (Shopify toxiproxy) |
-| `autossh` | Runs `test_integration.py` against the other two |
+| `priestsh` | Runs `test_integration.py` against the other two |
 
 ```bash
 # build images and run the full integration suite
@@ -125,18 +144,25 @@ make docker-build
 make docker-clean
 ```
 
-The autossh container connects through toxiproxy so that the tests can
+The priestsh container connects through toxiproxy so that the tests can
 inject latency, connection resets, and bandwidth limits to verify reconnection
 behaviour.
 
 ## Project structure
 
 ```
-autossh.py            # main script
-test_autossh.py       # unit tests (mocked)
-test_integration.py   # integration tests (Docker only)
-Dockerfile.autossh    # image that runs the integration tests
-Dockerfile.sshd       # OpenSSH server image
-docker-compose.yml    # wires up sshd + toxiproxy + autossh
-Makefile              # install / test / docker-test targets
+priestsh.py             # main script
+conftest.py             # shared test fixture (forwards are torn down either way)
+requirements.txt        # runtime dependencies
+requirements-dev.txt    # test dependencies
+test_priestsh.py        # unit tests (mocked)
+test_integration.py     # integration tests (Docker only)
+Dockerfile.priestsh     # image that runs the integration tests
+Dockerfile.sshd         # OpenSSH server image
+docker-compose.yml      # wires up sshd + toxiproxy + priestsh
+Makefile                # install / test / docker-test targets
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -24,6 +24,17 @@ Architecture (single file, organized into small classes):
     reverse_forward     ssh -R on paramiko directly (not fabric's forward_remote):
                         a local service that is down closes just the forwarded
                         connection, never the SSH session.
+    local_forward       ssh -L on paramiko directly (not fabric's forward_local):
+                        a remote target that is down closes just the forwarded
+                        connection, and a torn-down forward stops all of its
+                        relays together, in bounded time, instead of one at a
+                        time -- a relay writing to a client that stopped reading
+                        is closed, not waited for.
+    _stop_relays        the shared teardown of both forwards' relays: stop all,
+                        join against a deadline, then shut the sockets of the
+                        ones still up and join again.
+    _add_relay          record a relay, dropping the finished ones (a finished
+                        Tunnel holds its channel, sockets and buffers).
     TransportWatchdog   closes the SSH transport when a step that waits on the
                         remote's reply overruns (a silently dead link).
     GuardedForward      a TunnelStrategy's forward, with its set-up and its
@@ -67,7 +78,7 @@ Failure recovery (innermost -> outermost):
     backoff, as a standby.
     Not done on a layer-1 recreate inside a live session, where the holder
     may be that session itself.
-    One copy per tunnel per host: a lock in ~/.local/state/autossh refuses a
+    One copy per tunnel per host: a lock in ~/.local/state/priestsh refuses a
     second.
     SIGTERM / SIGHUP / Ctrl-C exit cleanly.
     The script should **never** crash/die under normal operation.
@@ -82,21 +93,26 @@ Liveness probing never runs a command on the remote, so the remote's auth log
         end-to-end probe of the actual reverse listener, so it catches a "live
         drop" (connection up but forward silently dead) that a transport check
         would miss.
-      - forward tunnel-check: a local socket connect to 127.0.0.1:<local_port>.
-
+      - forward tunnel-check: a local socket connect to 127.0.0.1:<local_port>
+        (the listener is local, so that alone proves nothing about the remote),
+        ending with the request OpenSSH's ServerAliveInterval sends -- sshd
+        answers it with REQUEST_FAILURE, and the round trip is the point. It is
+        bounded by REPLY_TIMEOUT, not by --probe-timeout: a busy link answers
+        late, and a fired watchdog closes the transport.
 Pre-requisites:
     pip install invoke fabric paramiko
 
 Usage examples:
     # reverse (default):  ssh -R 12345:localhost:22 my.server.org
-    python autossh.py -H my.server.org -l 22 -r 12345
+    python priestsh.py -H my.server.org -l 22 -r 12345
 
     # forward:            ssh -L 8080:localhost:80 my.server.org
-    python autossh.py -m forward -H my.server.org -l 8080 -r 80
+    python priestsh.py -m forward -H my.server.org -l 8080 -r 80
 </description>
 """
 import os
 import re
+import errno
 import sys
 import time
 import glob
@@ -104,6 +120,7 @@ import fcntl
 import hashlib
 import ipaddress
 import signal
+import select
 import socket
 import logging
 import argparse
@@ -118,7 +135,7 @@ from paramiko.config import SSHConfig
 from paramiko.ssh_exception import SSHException
 
 
-logger = logging.getLogger("autossh")
+logger = logging.getLogger("priestsh")
 
 
 # ---------------------------------------------------------------------------
@@ -126,7 +143,9 @@ logger = logging.getLogger("autossh")
 # ---------------------------------------------------------------------------
 
 CONNECT_TIMEOUT = 30              # s; bound conn.open() so a black-holed peer can't hang it
-PROBE_TIMEOUT = 2                 # s; tunnel-check probe timeout (direct-tcpip / local socket)
+PROBE_TIMEOUT = 2                 # s; reverse probe (direct-tcpip) and forward local connect.
+                                  # The forward's round trip to the remote is bounded by
+                                  # REPLY_TIMEOUT instead: a busy link answers late.
 TUNNEL_RECREATE_DELAY = 1         # s; pause between tunnel-context recreations
 DEFAULT_TUNNEL_CHECK_EVERY = 3    # run the end-to-end tunnel check every Nth keep-alive tick
 DEFAULT_TUNNEL_CHECK_RETRIES = 3  # consecutive tunnel-check failures -> escalate to full reconnect
@@ -134,8 +153,18 @@ REPLY_TIMEOUT = 10                # s; bound each wait for the remote's reply (f
 REMOTE_COMMAND_TIMEOUT = 10       # s; bound each cleanup command (a stalled sudo must not hang a reconnect)
 STALE_AFTER_KEEPALIVES = 3        # an ssh session silent for this many keep-alive intervals is stale
 LOCAL_CONNECT_TIMEOUT = 5         # s; reverse mode: connect a forwarded connection to the local service
-UNREACHABLE_WARN_EVERY = 60       # s; at most one "local service unreachable" warning per this
-LOCK_DIR = "~/.local/state/autossh"  # one lock file per tunnel: refuses a second copy on this host
+LOCAL_LISTEN_BACKLOG = 128        # forward mode: pending local connections the listener holds (fabric: 1)
+ACCEPT_POLL = 1                   # s; forward mode: how long the accept thread waits for a client
+# accept() errnos that mean "this one connection is gone", not "the listener is
+# gone" (accept(2): ECONNABORTED, EPROTO, ENOTCONN, ENETDOWN, EHOSTUNREACH ...).
+TRANSIENT_ACCEPT_ERRNOS = frozenset(
+    getattr(errno, name) for name in ("ECONNABORTED", "EPROTO", "ENOTCONN",
+                                      "ENETDOWN", "ENETUNREACH", "EHOSTUNREACH",
+                                      "EINTR") if hasattr(errno, name))
+RELAY_STOP_TIMEOUT = 1.5          # s; per round: wait for the relays of a torn-down forward to stop
+PRUNE_EVERY = 32                  # connections between scans that drop finished relays
+UNREACHABLE_WARN_EVERY = 60       # s; at most one "target unreachable" warning per this
+LOCK_DIR = "~/.local/state/priestsh"  # one lock file per tunnel: refuses a second copy on this host
 
 
 # ---------------------------------------------------------------------------
@@ -348,7 +377,7 @@ class TunnelStrategy:
 
     def open(self, conn):
         """Return the forward as a context manager (reverse: reverse_forward;
-        forward: Fabric's forward_local)."""
+        forward: local_forward)."""
         raise NotImplementedError
 
     def check_health(self, conn) -> bool:
@@ -383,24 +412,25 @@ def reverse_forward(conn, remote_port, local_port, local_host="localhost"):
     transport = conn.transport
     lock = threading.Lock()
     tunnels = []
-    state = {"closed": False, "warned": float("-inf"), "quiet": 0}
+    state = {"closed": False}
+    connect_failed = RateLimitedWarnings(UNREACHABLE_WARN_EVERY)
+    unreachable_limiter = RateLimitedWarnings(UNREACHABLE_WARN_EVERY)
+    since_prune = [0]
 
     def unreachable(exc):
         with lock:
-            now = time.monotonic()
-            loud = now - state["warned"] >= UNREACHABLE_WARN_EVERY
-            if loud:
-                quiet, state["warned"], state["quiet"] = state["quiet"], now, 0
-            else:
-                state["quiet"] += 1
-        if loud:
-            more = f"; {quiet} more since the last warning" if quiet else ""
-            logger.warning("cannot reach the local service %s:%s (%s): closing the "
-                           "forwarded connection; the tunnel stays up%s",
-                           local_host, local_port, exc, more)
-        else:
-            logger.debug("cannot reach the local service %s:%s (%s)",
-                         local_host, local_port, exc)
+            if state["closed"] or not transport.is_active():
+                # Either this forward is being torn down, or the transport is
+                # gone and the connection failed because of that: the other end
+                # did not refuse it. A warning would read as a new fault. A
+                # target that is really down warns again on the next check,
+                # which travels through the next forward and its fresh limiter.
+                logger.debug("a forwarded connection failed while the transport "
+                             "was going away: %s", exc)
+                return
+        unreachable_limiter.warn(
+            f"cannot reach the local service {local_host}:{local_port} ({exc}): "
+            f"closing the forwarded connection; the tunnel stays up")
 
     def connect(channel):
         sock = socket.socket()
@@ -413,22 +443,23 @@ def reverse_forward(conn, remote_port, local_port, local_host="localhost"):
             unreachable(exc)        # say why before the client sees the close
             channel.close()
             return
-        with lock:
-            if not state["closed"]:
-                tunnel = Tunnel(channel=channel, sock=sock, finished=threading.Event())
-                tunnels.append(tunnel)
-                tunnel.start()
-                return
-        sock.close()               # the forward was torn down meanwhile
+        try:
+            with lock:
+                if not state["closed"]:
+                    _add_relay(tunnels, channel, sock, since_prune)
+                    return
+        except Exception as exc:
+            connect_failed.warn(f"cannot handle a forwarded connection: {exc}")
+        sock.close()               # torn down, or no relay could start
         channel.close()
 
     def handler(channel, origin, server):
         # Runs in paramiko's transport thread: must neither block nor raise.
         try:
             threading.Thread(target=connect, args=(channel,), daemon=True,
-                             name="autossh-forward-connect").start()
+                             name="priestsh-forward-connect").start()
         except Exception as exc:
-            logger.warning("cannot handle a forwarded connection: %s", exc)
+            connect_failed.warn(f"cannot handle a forwarded connection: {exc}")
 
     transport.request_port_forward(address="localhost", port=remote_port,
                                    handler=handler)
@@ -438,11 +469,16 @@ def reverse_forward(conn, remote_port, local_port, local_host="localhost"):
         with lock:
             state["closed"] = True
             live = list(tunnels)
-        for tunnel in live:
-            tunnel.finished.set()
-        for tunnel in live:
-            tunnel.join()
-        transport.cancel_port_forward(address="localhost", port=remote_port)
+        _stop_relays(live)
+        connect_failed.flush("forwarded connections (no worker thread)")
+        unreachable_limiter.flush("forwarded connections (the local service is "
+                                  "unreachable)")
+        # Same reasoning as the forward's join: cancel_port_forward sends a
+        # global request and waits for the reply, and paramiko's wait loop runs
+        # until the transport goes inactive -- which a frozen transport thread
+        # never does. An abandoned reverse forward would hang the shutdown.
+        if not sys.is_finalizing():
+            transport.cancel_port_forward(address="localhost", port=remote_port)
 
 
 class ReverseTunnelStrategy(TunnelStrategy):
@@ -492,6 +528,367 @@ class ReverseTunnelStrategy(TunnelStrategy):
         return True
 
 
+class RateLimitedWarnings:
+    """At most one warning per ``every`` seconds, counting the ones it swallowed.
+
+    The failures it is for happen in floods -- a connection storm, a moment
+    without file descriptors -- and one line per connection on a console nobody
+    rotates is not information, it is the loss of the signal. The file log keeps
+    every suppressed line at DEBUG; this protects stderr and the journal.
+
+    ``flush()`` reports what a burst swallowed once the burst is over, because
+    the count otherwise leaves with the object: a recreate or a reconnect throws
+    the limiter away, and the next loud warning may be about something else,
+    hours later. It gives the wall-clock span rather than "in the last Ns",
+    which is a lie whenever the flush comes later than the burst."""
+
+    def __init__(self, every):
+        self._every = every
+        self._lock = threading.Lock()
+        self._warned = float("-inf")
+        self._quiet = 0
+        self._first = None      # wall clock of the first swallowed event
+        self._last = None
+
+    def warn(self, message):
+        with self._lock:
+            now = time.monotonic()
+            if now - self._warned < self._every:
+                self._quiet += 1
+                wall = time.time()
+                self._first = wall if self._first is None else self._first
+                self._last = wall
+                logger.debug("%s (suppressed)", message)
+                return False           # swallowed: the file log has it
+            quiet, first, last = self._quiet, self._first, self._last
+            self._warned, self._quiet, self._first, self._last = now, 0, None, None
+            what = message
+        more = f"; {quiet} more failures since the last warning" if quiet else ""
+        logger.warning("%s%s", what, more)
+        return True            # this failure reached stderr
+
+    def flush(self, what="failures"):
+        """Report a burst that has ended, or nothing if there was none."""
+        with self._lock:
+            quiet, first, last = self._quiet, self._first, self._last
+            self._quiet, self._first, self._last = 0, None, None
+        if not quiet:
+            return
+        # "N more", never a total: the loud warning already said one of them.
+        span = ""
+        if first is not None and last is not None and last - first >= 1:
+            fmt = "%Y-%m-%d %H:%M:%S"
+            span = (f" between {time.strftime(fmt, time.localtime(first))}"
+                    f" and {time.strftime(fmt, time.localtime(last))}")
+        logger.warning("%d more %s were dropped%s", quiet, what, span)
+
+
+def _stop_relays(relays):
+    """Stop every relay, then join them -- in bounded time.
+
+    A relay only looks at its stop flag between the halves of a 1 s ``select``,
+    and fabric's ``Tunnel`` relays with a *blocking* ``sendall`` on the other end:
+    a local client that stopped reading while the remote keeps sending leaves the
+    relay asleep in that ``sendall``, where neither the stop flag nor the transport
+    watchdog reaches it (the watchdog closes the channel, which unblocks the
+    paramiko side but not a write to a local socket). An unbounded join there
+    would hang the teardown, and with it the reconnect and the exit on SIGTERM.
+    So: stop them all, join against a shared deadline, then shut the sockets of
+    the ones still up -- which makes the blocked ``sendall`` fail -- and join
+    again against a second deadline.
+    """
+    for relay in relays:
+        relay.finished.set()
+    deadline = time.monotonic() + RELAY_STOP_TIMEOUT
+    for relay in relays:
+        relay.join(max(0.0, deadline - time.monotonic()))
+
+    stuck = [relay for relay in relays if relay.is_alive()]
+    if not stuck:
+        return
+    logger.warning("%d forwarded connection(s) did not stop; closing them", len(stuck))
+    for relay in stuck:
+        try:
+            relay.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            relay.channel.close()
+        except Exception as exc:            # one stuck relay must not hide the rest
+            logger.debug("could not close the channel of a stuck relay: %s", exc)
+    deadline = time.monotonic() + RELAY_STOP_TIMEOUT
+    for relay in stuck:
+        relay.join(max(0.0, deadline - time.monotonic()))
+    for relay in stuck:
+        if relay.is_alive():
+            logger.warning("a forwarded connection will not stop; leaving it to finish "
+                           "on its own (it is a daemon thread)")
+
+
+def _wait_for_wake(wake_r, timeout=1.0):
+    """Wait for the teardown's wake byte, or for ``timeout``. Returns True if it
+    came. Used where a loop would otherwise sleep where nothing can wake it.
+
+    ``poll``, not ``select``: the wake socket is created beside the listener, so
+    it is past descriptor 1023 exactly when the listener is, and ``select``
+    raises ValueError there -- which would read as "the teardown is here" and end
+    the accept loop without a word."""
+    poller = select.poll()
+    poller.register(wake_r, select.POLLIN)
+    try:
+        return bool(poller.poll(int(timeout * 1000)))
+    except OSError:
+        return True               # the socket is gone: the teardown is here
+
+
+def _add_relay(tunnels, channel, sock, since_prune):
+    """Record a relay for ``channel``/``sock``, now and then dropping the ones
+    that finished.
+
+    A finished ``Tunnel`` keeps its channel, both sockets and its buffers alive
+    (measured at ~10 KB per finished connection), and the forward's health check
+    opens one of these every few seconds, so an idle healthy forward would
+    otherwise grow by tens of megabytes a day for the life of the session.
+
+    Dropping them is a scan of the live list, and this runs under the forward's
+    lock, so it happens once every ``PRUNE_EVERY`` connections instead of once
+    per connection (measured 1.36 ms per new connection at 2000 live relays).
+    ``since_prune`` is the caller's counter, so the bound on held memory is
+    ``PRUNE_EVERY`` finished relays, not zero.
+
+    Raises if the thread cannot start (a pids limit in a connection flood). It
+    closes nothing: ``Channel.close`` can wait for window on a stalled link, and
+    the caller does it outside the lock, where a teardown is not held up."""
+    since_prune[0] += 1
+    if since_prune[0] >= PRUNE_EVERY:
+        tunnels[:] = [relay for relay in tunnels if relay.is_alive()]
+        since_prune[0] = 0
+    relay = Tunnel(channel=channel, sock=sock, finished=threading.Event())
+    relay.start()
+    tunnels.append(relay)
+    return relay
+
+
+@contextlib.contextmanager
+def local_forward(conn, local_port, remote_port, remote_host="localhost",
+                  local_host="localhost"):
+    """``ssh -L local_port:remote_host:remote_port`` on ``conn``'s transport:
+    fabric's ``forward_local``, minus four defects.
+
+    - fabric's accept loop opened each forwarded connection's ``direct-tcpip``
+      channel inline, with no error handling. A refused remote target raised
+      inside the ``TunnelManager`` thread and ended it: invoke's thread wrapper
+      keeps the dead thread's frame, and with it the listening socket, so the
+      port stayed bound with nobody accepting -- local clients hung while the
+      tunnel check (a local connect) kept passing -- and the forward's exit then
+      re-raised the stored exception. Here every client gets a worker thread, and
+      a failed open closes just that client (one warning per
+      ``UNREACHABLE_WARN_EVERY``): what ``ssh -L`` does with a dead target.
+    - The same inline open ran with paramiko's default channel timeout
+      (``Transport.channel_timeout``, 1 h), so one peer whose remote was slow to
+      answer blocked every new connection behind it. Here the open happens off
+      the accept loop, in a worker per client, and it is deliberately given no
+      deadline of its own: ``ssh -L`` waits for the open too, and a client-facing
+      bound drops a connection that a busy link would have served (and paramiko
+      sends no CLOSE for an abandoned open, so that channel stays open on the
+      remote for the life of the session).
+    - fabric's teardown stopped its relay threads one at a time and joined each
+      (an idle one notices its stop flag within its 1 s ``select`` timeout), so
+      ~10 idle forwarded connections overran ``REPLY_TIMEOUT`` on a healthy
+      link, and ``GuardedForward``'s watchdog turned a layer-1 tunnel recreate
+      into a layer-2 reconnect. Here all of them are told to stop, then joined.
+    - ``listen(1)`` -- a burst of connections overflows the backlog -- and a
+      10 ms busy-poll accept loop become a real backlog and a ``select`` with a
+      timeout.
+
+    The relay is fabric's ``Tunnel``, as in ``reverse_forward``. It uses
+    ``conn.transport`` directly, so it never logs in again by itself; the caller
+    makes sure the transport is up (GuardedForward does), and bounds the set-up
+    and the teardown waits."""
+    transport = conn.transport
+    lock = threading.Lock()
+    tunnels = []
+    state = {"closed": False, "no_fd_since": None, "no_fd_loud": False}
+    serve_failed = RateLimitedWarnings(UNREACHABLE_WARN_EVERY)
+    fd_exhausted = RateLimitedWarnings(UNREACHABLE_WARN_EVERY)
+    unreachable_limiter = RateLimitedWarnings(UNREACHABLE_WARN_EVERY)
+    since_prune = [0]
+
+    def unreachable(exc):
+        with lock:
+            if state["closed"] or not transport.is_active():
+                # Either this forward is being torn down, or the transport is
+                # gone and the connection failed because of that: the other end
+                # did not refuse it. A warning would read as a new fault. A
+                # target that is really down warns again on the next check,
+                # which travels through the next forward and its fresh limiter.
+                logger.debug("a forwarded connection failed while the transport "
+                             "was going away: %s", exc)
+                return
+        unreachable_limiter.warn(
+            f"cannot reach the remote service {remote_host}:{remote_port} ({exc}): "
+            f"closing the forwarded connection; the tunnel stays up")
+
+    def serve(client, addr):
+        """One local client: open its channel on the remote, then relay it."""
+        try:
+            channel = transport.open_channel(
+                "direct-tcpip", (remote_host, remote_port), addr)
+        except Exception as exc:
+            unreachable(exc)        # say why before the client sees the close
+            client.close()
+            return
+        try:
+            with lock:
+                if not state["closed"]:
+                    _add_relay(tunnels, channel, client, since_prune)
+                    return
+        except Exception as exc:
+            serve_failed.warn(f"cannot serve a forwarded connection: {exc}")
+        # Outside the lock, and for both ways of getting here: the forward was
+        # torn down while this channel was opening, or no relay could start.
+        # Channel.close sends EOF and CLOSE, which can wait for window on a
+        # stalled link, so a teardown must not be queued behind it.
+        channel.close()
+        client.close()
+
+    def accept_loop():
+        """Hand every local client to a worker thread, until the forward is torn
+        down. Fabric's accept loop did the same, but it also opened the channels
+        there; here it only accepts, and waits in ``select`` with a timeout
+        instead of busy-polling every 10 ms. It closes the listener itself, so
+        the port is free by the time the teardown's join returns, and nothing
+        ever selects on a descriptor another thread closed.
+
+        The listener is non-blocking on purpose: a ``select`` that timed out, or
+        one that reported a connection that was already gone, must not leave
+        this thread asleep in ``accept()`` -- the teardown joins it, and a
+        thread nothing can wake turns a clean stop into a killed process.
+
+        Not every ``accept()`` error means "the listener went away": Linux
+        documents a set of errnos to treat like EAGAIN, and running out of file
+        descriptors -- a couple of fds per relay -- is a condition this recovers
+        from, not one to die quietly in.
+
+        ``poll`` rather than ``select``: ``select`` raises ValueError for any
+        descriptor at or above 1024, which is exactly the state an operator who
+        raised the fd limit and then ran out of them is in. The wait is on
+        ``wake_r`` too, so a back-off can be ended by a teardown."""
+        poller = select.poll()
+        poller.register(listener, select.POLLIN)
+        poller.register(wake_r, select.POLLIN)
+        try:
+            while True:
+                try:
+                    events = dict(poller.poll(int(ACCEPT_POLL * 1000)))
+                except OSError as exc:       # the listener went away under us
+                    logger.warning("cannot wait for forwarded connections: %s", exc)
+                    return
+                if wake_r.fileno() in events or state["closed"]:
+                    return
+                if listener.fileno() not in events:
+                    # Nothing to accept. The listener is also non-blocking and
+                    # accept() also tolerates EAGAIN, so this is a third way to
+                    # say the same thing -- each of the three has a test that
+                    # reaches its own path, and the original bug was an accept()
+                    # on a poll that had said nothing.
+                    continue
+                try:
+                    client, addr = listener.accept()
+                except BlockingIOError:         # nothing pending after all
+                    continue
+                except OSError as exc:
+                    code = getattr(exc, "errno", None)
+                    if code in TRANSIENT_ACCEPT_ERRNOS:
+                        continue           # this connection is gone, not the listener
+                    if code in (errno.EMFILE, errno.ENFILE):
+                        if state["no_fd_since"] is None:
+                            state["no_fd_since"] = time.monotonic()
+                            state["no_fd_loud"] = fd_exhausted.warn(
+                                f"out of file descriptors; retrying the "
+                                f"forwarded connections: {exc}")
+                        # The backlog stays full while the descriptors are gone,
+                        # so wait -- on the wake socket, which a teardown can end.
+                        if _wait_for_wake(wake_r):
+                            return
+                        continue
+                    logger.warning("cannot accept forwarded connections: %s", exc)
+                    return
+                if state["no_fd_since"] is not None:
+                    # Nothing was lost: the backlog was served as soon as the
+                    # descriptors came back. Only an episode that was *reported*
+                    # gets a line here -- INFO goes to stderr like a warning
+                    # does, and a shortage that flaps under a connection storm
+                    # would otherwise put one line a second on the journal.
+                    took = time.monotonic() - state["no_fd_since"]
+                    loud, state["no_fd_since"] = state["no_fd_loud"], None
+                    logger.log(logging.INFO if loud else logging.DEBUG,
+                               "accepting forwarded connections again after %.0fs "
+                               "without file descriptors", took)
+                client.setblocking(True)     # see the note in the comment below
+                try:
+                    client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError as exc:
+                    logger.debug("cannot disable Nagle on a forwarded "
+                                 "connection: %s", exc)
+                try:
+                    threading.Thread(target=serve, args=(client, addr),
+                                     daemon=True,
+                                     name="priestsh-forward-serve").start()
+                except Exception as exc:
+                    serve_failed.warn(f"cannot handle a forwarded connection: {exc}")
+                    client.close()
+        finally:
+            listener.close()
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    wake_r, wake_w = socket.socketpair()
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((local_host, local_port))
+        listener.listen(LOCAL_LISTEN_BACKLOG)
+        # Non-blocking, so accept() can never sleep: the teardown joins this
+        # thread. The accepted sockets are set blocking again by hand, because
+        # CPython's accept() only forces blocking when the listener had a
+        # *positive* timeout (Lib/socket.py, issue #7995) and this one has 0 --
+        # on Linux accept(2) does not pass O_NONBLOCK on, but on macOS it does,
+        # and a relay's blocking sendall would then fail on the first slow client.
+        listener.setblocking(False)
+        acceptor = threading.Thread(target=accept_loop, daemon=True,
+                                    name="priestsh-forward-accept")
+        acceptor.start()
+    except BaseException:
+        # No half-open forward: nothing may be left bound or waiting.
+        listener.close()
+        wake_r.close()
+        wake_w.close()
+        raise
+
+    try:
+        yield
+    finally:
+        with lock:
+            state["closed"] = True
+            live = list(tunnels)
+        try:
+            wake_w.sendall(b"\0")      # take the accept thread out of select()
+        except OSError:
+            pass
+        # Not while the interpreter is shutting down: a forward abandoned
+        # without its __exit__ is finalised by the shutdown GC, and daemon
+        # threads are frozen by then, so this join would never return and the
+        # process would never exit -- a hung pytest instead of a failing one.
+        # Nothing needs freeing at that point; the OS frees it all.
+        if not sys.is_finalizing():
+            acceptor.join()            # it closes the listener: port free again
+        wake_r.close()
+        wake_w.close()
+        _stop_relays(live)
+        # A burst that ended is reported here, while the count still exists.
+        serve_failed.flush("forwarded connections (no worker thread)")
+        unreachable_limiter.flush("forwarded connections (the remote refused)")
+
+
 class ForwardTunnelStrategy(TunnelStrategy):
     """ssh -L: local_port on the local machine -> remote's localhost:remote_port."""
 
@@ -505,19 +902,26 @@ class ForwardTunnelStrategy(TunnelStrategy):
                 f"-> remote port {self.remote_port}")
 
     def open(self, conn):
-        # Fabric's forward_local runs the bind in a TunnelManager thread and
-        # swallows failures silently, leaving the context manager "succeed"
-        # with no local listener. Probe the bind synchronously here so the
-        # operator sees a real error instead of mysterious refused connections.
+        # local_forward binds synchronously, so a taken port raises here anyway;
+        # probe first so the operator gets the explanation before any SSH work
+        # starts. Fabric's forward_local ran its bind in a thread and swallowed
+        # the failure, leaving a context manager that "succeeded" with no local
+        # listener -- which is why this check exists.
         self._preflight_bind()
-        return conn.forward_local(
-            local_port=self.local_port,
-            remote_host="localhost",
-            remote_port=self.remote_port)
+        return local_forward(conn, local_port=self.local_port,
+                             remote_port=self.remote_port)
 
     def _preflight_bind(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
+            # SO_REUSEADDR, exactly as the real listener sets it. Without it the
+            # bind also fails against a TIME-WAIT or FIN-WAIT-2 socket left over
+            # from a past connection on this port -- which this forward's own
+            # teardown leaves behind every time it closes a live client -- and a
+            # failed preflight is a layer-2 reconnect, not a layer-1 recreate: the
+            # tool would re-login on a growing backoff for the ~60 s the kernel
+            # keeps the socket, instead of reopening the forward.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("127.0.0.1", self.local_port))
         except OSError as exc:
             raise RuntimeError(
@@ -529,14 +933,66 @@ class ForwardTunnelStrategy(TunnelStrategy):
             sock.close()
 
     def check_health(self, conn):
-        # Listener is local to this process; probe by connecting to 127.0.0.1.
+        # Two halves, because the listener is local to this process: a connect to
+        # 127.0.0.1 proves the forward exists, and only that. A remote that has
+        # stopped answering -- a NAT timeout, a wedged sshd, a link that went
+        # silent -- leaves both the listener and the TCP connection looking fine,
+        # and every new client then pins a worker thread and an fd waiting for a
+        # channel open that never completes. The second half is the round trip.
         try:
             with socket.create_connection(("127.0.0.1", self.local_port),
                                           timeout=self.probe_timeout):
-                return True
+                pass
         except OSError as e:
             logger.warning("forward tunnel check failed: %s", e)
             return False
+        return self._remote_answers(conn)
+
+    def _remote_answers(self, conn):
+        """Ask the remote to answer at all: the request OpenSSH's
+        ``ServerAliveInterval`` sends, which sshd replies to with REQUEST_FAILURE.
+
+        The answer is not the point; the round trip is. It opens no channel and no
+        session, so like the reverse probe it costs nothing in the remote's auth
+        log. ``global_request`` gives up by itself once the transport is gone (it
+        polls ``active`` every 0.1 s); a remote whose TCP is up but which never
+        replies is what the watchdog is for, and a fired watchdog closes the
+        transport, which ends the session and takes us to layer 2 -- the same
+        recovery reverse mode gets from its probe."""
+        transport = conn.transport
+        # REPLY_TIMEOUT, not probe_timeout: the watchdog's job here is to end a
+        # wait that will never be answered, and a *busy* link answers late. The
+        # request queues behind the forward's own data -- up to a channel window
+        # per busy channel -- so a 2 s bound cut every upload on an uplink below
+        # about 7 Mbit/s at its first check, and a fired watchdog closes the
+        # transport, which made that a session kill rather than a failed check.
+        started = time.monotonic()
+        with TransportWatchdog(conn, max(REPLY_TIMEOUT, self.probe_timeout),
+                               "the remote's answer to a keep-alive request"):
+            try:
+                transport.global_request("keepalive@openssh.com", wait=True)
+            except Exception as exc:
+                # A failed check is explained by the watchdog's WARNING or by
+                # layer 2's reconnect -- never by an "answer" line, so this says
+                # how long it waited and nothing more.
+                logger.debug("the remote did not answer a keep-alive request in "
+                             "%.1fs: %s", time.monotonic() - started, exc)
+                return False
+        took = time.monotonic() - started
+        # ``is_active()`` and not just "no exception": paramiko's
+        # ``global_request(wait=True)`` *returns None* once the transport is
+        # gone (transport.py's wait loop returns when ``active`` goes false), so
+        # a dead remote would otherwise log "took 3.0s" on the line after the
+        # watchdog said it never answered.
+        if took > self.probe_timeout and transport.is_active():
+            # The link is nearing the bound that would decide it is dead. Worth
+            # an INFO line for whoever is watching a slow uplink; it is also how
+            # the integration test proves a green run was a *throttled* run.
+            logger.info("the remote's answer to a keep-alive request took %.1fs; "
+                        "--probe-timeout is %ds", took, self.probe_timeout)
+        # No "the guard fired" branch here: _fire closes the transport, so the
+        # check above returns first. _fire has already logged why.
+        return bool(transport.is_active())
 
 
 def make_strategy(mode, local_port, remote_port, probe_timeout=PROBE_TIMEOUT):
@@ -718,10 +1174,10 @@ class PersistentTunnel:
         on a black-holed/stalled link the write buffers and ``is_active()`` can
         stay True until paramiko's read thread errors or TCP times out
         (minutes). Prompt detection of a silently-dead tunnel is carried by the
-        layer-1 probe (``ReverseTunnelStrategy.check_health`` — a direct-tcpip
-        channel with a 2s timeout) which runs every
-        ``HealthMonitor.TUNNEL_CHECK_EVERY`` ticks, so worst-case end-to-end
-        detection is about ``TUNNEL_CHECK_EVERY * keep_alive_interval + 2s``."""
+        layer-1 probes, which run every ``HealthMonitor.TUNNEL_CHECK_EVERY``
+        ticks: the reverse one (a direct-tcpip channel, ``probe_timeout``) and
+        the forward one (a local connect plus a keep-alive request to the remote,
+        bounded by ``REPLY_TIMEOUT``)."""
         try:
             transport = conn.transport
             if transport is None or not transport.is_active():
@@ -1149,7 +1605,7 @@ def acquire_instance_lock(mode, remote_host, local_port, remote_port, lock_dir=N
         fobj.seek(0)
         holder = fobj.read().strip() or "?"
         fobj.close()
-        raise SystemExit(f"autossh: this tunnel is already running "
+        raise SystemExit(f"priestsh: this tunnel is already running "
                          f"(pid {holder}, lock {path})")
     except OSError as exc:
         fobj.close()
@@ -1178,7 +1634,7 @@ def setup_logging():
 
     log_dir = os.path.expanduser("~/.local/log")
     os.makedirs(log_dir, exist_ok=True)
-    log_file = os.path.join(log_dir, "autossh.log")
+    log_file = os.path.join(log_dir, "priestsh.log")
     file_handler = logging.FileHandler(log_file)
     file_handler.setLevel(logging.DEBUG)
     file_handler.setFormatter(logging.Formatter(log_format, datefmt=log_date_format))
@@ -1228,7 +1684,7 @@ def _resolve_version():
     The git lookup is anchored to the directory of __file__ (NOT the cwd), so a
     deployed copy run from elsewhere resolves its own repo or falls back to a
     checksum — running it from $HOME won't accidentally describe some unrelated
-    repo. "dirty" is FILE-level (is autossh.py itself modified?), the honest
+    repo. "dirty" is FILE-level (is priestsh.py itself modified?), the honest
     signal for a single-file tool, rather than repo-level.
 
     Precedence — tag/describe -> commit hash -> file checksum:
@@ -1269,12 +1725,12 @@ def parse_cli_args():
         epilog=(
             "examples:\n"
             "  reverse tunnel (default):\n"
-            "    python autossh.py -H my.server.org -u alice -l 22 -r 12345 -i 5 -c 3\n"
+            "    python priestsh.py -H my.server.org -u alice -l 22 -r 12345 -i 5 -c 3\n"
             "    equivalent ssh command:\n"
             "      ssh -N -R 12345:localhost:22 alice@my.server.org\n"
             "\n"
             "  forward tunnel:\n"
-            "    python autossh.py -m forward -H my.server.org -u alice -l 8080 -r 80\n"
+            "    python priestsh.py -m forward -H my.server.org -u alice -l 8080 -r 80\n"
             "    equivalent ssh command:\n"
             "      ssh -N -L 8080:localhost:80 alice@my.server.org\n"
             "\n"
@@ -1283,7 +1739,7 @@ def parse_cli_args():
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("-V", "--version", action="version",
-                        version=f"autossh {version}")
+                        version=f"priestsh {version}")
     parser.add_argument("-H", "--remote-host", required=True,
                         help="remote server hostname or IP")
     parser.add_argument("-u", "--remote-user", default=None,
@@ -1311,8 +1767,11 @@ def parse_cli_args():
     parser.add_argument("--tunnel-check-retries", type=int,
                         default=DEFAULT_TUNNEL_CHECK_RETRIES,
                         help="consecutive tunnel-check failures before escalating "
-                             "to a full reconnect (default: %(default)s)")
-    parser.add_argument("--probe-timeout", type=int, default=PROBE_TIMEOUT,
+                             "to a full reconnect (default: %(default)s). A check "
+                             "that gets no answer from the remote at all ends "
+                             "the session at once, whatever this says")
+    parser.add_argument("--probe-timeout", type=_positive_int,
+                        default=PROBE_TIMEOUT,
                         help="timeout (s) for the tunnel-check probe "
                              "(default: %(default)s)")
     return parser.parse_args()
