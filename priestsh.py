@@ -473,7 +473,12 @@ def reverse_forward(conn, remote_port, local_port, local_host="localhost"):
         connect_failed.flush("forwarded connections (no worker thread)")
         unreachable_limiter.flush("forwarded connections (the local service is "
                                   "unreachable)")
-        transport.cancel_port_forward(address="localhost", port=remote_port)
+        # Same reasoning as the forward's join: cancel_port_forward sends a
+        # global request and waits for the reply, and paramiko's wait loop runs
+        # until the transport goes inactive -- which a frozen transport thread
+        # never does. An abandoned reverse forward would hang the shutdown.
+        if not sys.is_finalizing():
+            transport.cancel_port_forward(address="localhost", port=remote_port)
 
 
 class ReverseTunnelStrategy(TunnelStrategy):
@@ -869,7 +874,13 @@ def local_forward(conn, local_port, remote_port, remote_host="localhost",
             wake_w.sendall(b"\0")      # take the accept thread out of select()
         except OSError:
             pass
-        acceptor.join()                # it closes the listener: port free again
+        # Not while the interpreter is shutting down: a forward abandoned
+        # without its __exit__ is finalised by the shutdown GC, and daemon
+        # threads are frozen by then, so this join would never return and the
+        # process would never exit -- a hung pytest instead of a failing one.
+        # Nothing needs freeing at that point; the OS frees it all.
+        if not sys.is_finalizing():
+            acceptor.join()            # it closes the listener: port free again
         wake_r.close()
         wake_w.close()
         _stop_relays(live)

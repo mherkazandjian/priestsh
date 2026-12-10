@@ -2,6 +2,8 @@
 
 import contextlib
 import os
+import pathlib
+import subprocess
 import re
 import sys
 import time
@@ -2695,6 +2697,89 @@ class TestVersionFlag:
 # 17. SshConfigResolver.resolve_proxy (ProxyJump / ProxyCommand)
 # ===================================================================
 
+class TestAbandonedForwardExitsTheProcess:
+    """A forward a test never exits is finalised by the interpreter's shutdown
+    GC. Daemon threads are frozen by then, so an unguarded join in the teardown
+    never returns: the process never exits, and a hang looks like a slow machine
+    rather than a failure. Nothing needs freeing at that point -- the OS does."""
+
+    _SCRIPT = """
+import sys
+sys.path.insert(0, {tree!r})
+from unittest.mock import MagicMock
+import priestsh
+
+conn = MagicMock()
+conn.transport.is_active.return_value = True
+cm = priestsh.local_forward(conn, {port}, 8000)
+cm.__enter__()
+# Deliberately never exited: the generator is abandoned.
+print("forward open", flush=True)
+"""
+
+    def _run_abandoned(self, tmp_path):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        script = self._SCRIPT.format(tree=str(tmp_path), port=port)
+        return subprocess.run([sys.executable, "-c", script], capture_output=True,
+                              text=True, timeout=30)
+
+    _REVERSE_SCRIPT = """
+import sys, threading
+sys.path.insert(0, {tree!r})
+from unittest.mock import MagicMock
+import priestsh
+
+conn = MagicMock()
+conn.transport.is_active.return_value = True
+# What paramiko does when the peer is gone: the request is sent, and the wait
+# runs until the transport goes inactive -- which a frozen thread never does.
+conn.transport.cancel_port_forward.side_effect = lambda **k: threading.Event().wait()
+cm = priestsh.reverse_forward(conn, 8000, {port}, local_host="127.0.0.1")
+cm.__enter__()
+print("reverse forward open", flush=True)
+"""
+
+    def test_a_reverse_forward_left_open_does_not_stop_the_either(self, tmp_path):
+        # Same hang, other direction: the reverse teardown cancels the forward,
+        # and that cancel waits for a reply. No mutant of this guard is caught by
+        # the unit tests, because their transports are mocks that return at once.
+        (tmp_path / "priestsh.py").write_text(
+            pathlib.Path(priestsh.__file__).read_text())
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        try:
+            result = subprocess.run(
+                [sys.executable, "-c", self._REVERSE_SCRIPT.format(
+                    tree=str(tmp_path), port=port)],
+                capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            pytest.fail("the process never exited: the reverse teardown is waiting "
+                        "for a reply from a transport the shutdown has frozen")
+        assert result.returncode == 0, (
+            f"the process did not exit cleanly (rc {result.returncode}):\n"
+            f"{result.stdout[-500:]}{result.stderr[-1500:]}")
+
+    def test_the_process_exits_even_though_the_forward_was_never_torn_down(
+            self, tmp_path):
+        # priestsh.py has to sit next to the test's import path.
+        (tmp_path / "priestsh.py").write_text(
+            pathlib.Path(priestsh.__file__).read_text())
+        try:
+            result = self._run_abandoned(tmp_path)
+        except subprocess.TimeoutExpired:
+            pytest.fail("the process never exited: the abandoned forward's teardown "
+                        "is waiting on a thread the shutdown has frozen")
+        assert result.returncode == 0, (
+            f"the process did not exit cleanly (rc {result.returncode}):\n"
+            f"{result.stdout[-500:]}{result.stderr[-1500:]}")
+        assert "forward open" in result.stdout, result.stdout
+
+
 class TestRateLimitedWarnings:
     """The limiter behind every per-connection warning. R3-6 added the flush
     because a burst then a teardown lost the count: the limiter leaves with the
@@ -3090,9 +3175,17 @@ class TestRound2Gaps:
 
         relay = WindowStuckRelay()
         relay.start()
-        priestsh._stop_relays([relay])
-        assert not relay.is_alive(), "the channel of a stuck relay was never closed"
-        relay.sock.close()
+        # In a thread, for the same reason as its sibling: under a mutant that
+        # unbounds the join this test would block forever rather than fail.
+        done = threading.Event()
+        threading.Thread(target=lambda: (priestsh._stop_relays([relay]), done.set()),
+                         daemon=True).start()
+        try:
+            assert done.wait(2 * priestsh.RELAY_STOP_TIMEOUT + 2), (
+                "the teardown never returned: an unbounded join held it")
+            assert not relay.is_alive(), "the channel of a stuck relay was never closed"
+        finally:
+            relay.sock.close()
 
     def test_out_of_fds_backs_off_and_warns_once(self, caplog):
         class AlwaysEmfile(_FlakyListener):
