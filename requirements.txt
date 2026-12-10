@@ -1,0 +1,6 @@
+# Runtime dependencies. Lower bounds are the versions this code was tested
+# against; the Docker image installs the same set, so a bound is checked in two
+# places. Python 3.9 is the floor (see TODOS.md §5).
+fabric>=3.2,<4
+paramiko>=5.0,<6
+invoke>=2.2,<3

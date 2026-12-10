@@ -87,7 +87,22 @@ side; the stale-only cleanup still keeps them from fighting over the remote port
   interpreter proves the floor; a parse check (`ast.parse`) catches syntax only.
 - The Docker integration suite (needs `cap_add: SYS_PTRACE` on the sshd service; about 5 minutes).
 - A mutation-test harness: copy the tree per mutant, run pytest with `PYTHONDONTWRITEBYTECODE=1
-  -p no:cacheprovider`, count a timeout as killed. Every guard added so far was proven this way.
+  -p no:cacheprovider`. Every guard added so far was proven this way, and the harness learned
+  most of its rules the hard way:
+  - **A timeout is not a kill, and neither is an exception.** The mutant's own `TypeError` or an
+    `AttributeError` fails a test just as loudly as an assertion, and five "kills" across four
+    rounds were really that — one of them hid a guard with no test for two rounds. The report is
+    read, not the exit status: `AssertionError`, `Failed` and a rewritten `assert …` (which carries
+    no exception name) are kills; anything else is a suspect that fails the run.
+  - **The baseline must be clean *and* produce a readable report.** A passing baseline reads
+    nothing, so it cannot catch a report path that never resolves.
+  - **Record which tests kill which mutants, and diff every run.** Weakening a test that shares
+    its mutants with others changes no verdict and is invisible until the mutant survives; a
+    recorded-killer check catches it on the next run. The record and the runner live outside the
+    repo (`~/.local/state/claude-handoff/priestsh/`), so a renamed test here is not noticed there
+    until the next run — moving them in is the open part of this item.
+  - `--quick` runs each mutant's recorded killers by node id, which is the fast check; the full
+    matrix (90 mutants × the suite, 6 workers) is about 10 minutes.
 
 ## 6. Known limits and ideas
 

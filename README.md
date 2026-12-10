@@ -47,7 +47,7 @@ with exponential backoff.
 
 - Python 3.9+ on Linux/Unix (current paramiko requires 3.9; **3.12** is the
   tested baseline)
-- `pip install fabric paramiko invoke`
+- `pip install -r requirements.txt`
 - Reverse mode's stale-session cleanup needs passwordless `sudo` for `ss` on the
   remote (it runs `sudo -n`, which never prompts). Without it the cleanup is
   skipped with a warning, and a reconnect after a silent drop waits until the
