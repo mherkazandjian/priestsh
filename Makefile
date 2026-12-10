@@ -6,7 +6,10 @@ install:
 	pip install fabric paramiko invoke pytest pytest-timeout requests
 
 test:
-	pytest test_priestsh.py -v
+	# --timeout is not tidiness: a test that blocks in a join the code
+	# under test is supposed to bound produces no output at all, and a
+	# hang looks like a slow machine.
+	pytest test_priestsh.py -v --timeout=120
 
 # ── docker integration tests ──────────────────────────────────────────────────
 
