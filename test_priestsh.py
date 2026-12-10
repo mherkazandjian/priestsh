@@ -40,6 +40,7 @@ from priestsh import (
     ForwardTunnelStrategy,
     make_strategy,
     _handle_signal,
+    install_signal_handlers,
     setup_logging,
 )
 
@@ -72,74 +73,6 @@ def _mock_run_result(stdout="", stderr="", return_code=0):
     result.stderr = stderr
     result.return_code = return_code
     return result
-
-
-class _TrackedForward:
-    """A forward that remembers whether it was torn down.
-
-    A test that fails before its own ``cm.__exit__(...)`` leaves the generator
-    for the shutdown GC: with ``-x`` the session is already over, the abandoned
-    generator is finalised, and its teardown joins the acceptor thread -- a
-    daemon thread that finalisation has frozen, so the join never returns and
-    the process never exits. The mutant runner then reports a hang and throws
-    away the report.xml that held the real kill."""
-
-    def __init__(self, cm):
-        self._cm = cm
-        self.exited = False
-
-    def __enter__(self):
-        return self._cm.__enter__()
-
-    def __exit__(self, *exc):
-        result = self._cm.__exit__(*exc)
-        self.exited = True
-        return result
-
-
-@pytest.fixture(autouse=True)
-def _torn_down_forwards(request):
-    """Every forward a test opens is torn down, whether the test passed or not.
-
-    This is not tidiness: an un-exited forward is what turns a clean kill into a
-    120 s hang (see _TrackedForward), and it hides the failure the test was
-    written to report."""
-    live = []
-
-    def track(factory):
-        def wrapper(*args, **kwargs):
-            cm = _TrackedForward(factory(*args, **kwargs))
-            live.append(cm)
-            return cm
-        return wrapper
-
-    with patch.object(priestsh, "local_forward", track(priestsh.local_forward)), \
-            patch.object(sys.modules[__name__], "real_reverse_forward",
-                         track(real_reverse_forward)):
-        yield live
-    for cm in reversed(live):
-        if cm.exited:
-            continue
-        # Not silently, and not without a deadline: this fixture is what stopped
-        # the hang moving into a test that failed before its own teardown, and a
-        # fixture that blocks here would hide the failure the test was reporting.
-        # A teardown ERROR after the call's failure still leaves the report
-        # holding the kill.
-        warnings.warn(f"{request.node.name} left a forward open", stacklevel=2)
-        done = threading.Event()
-
-        def tear(cm=cm, done=done):
-            try:
-                cm.__exit__(None, None, None)
-            except Exception:      # a test that failed mid-forward may leave one
-                pass
-            finally:
-                done.set()
-
-        threading.Thread(target=tear, daemon=True).start()
-        if not done.wait(15):
-            pytest.fail("the leftover forward's teardown did not finish in 15s: "
-                        "a wait the code under test is meant to bound is unbounded")
 
 
 @pytest.fixture(autouse=True)
@@ -1148,12 +1081,26 @@ class TestGuardedForward:
 # ===================================================================
 
 def _refusing_port():
-    """A local port nothing listens on."""
-    s_ = socket.socket()
-    s_.bind(("127.0.0.1", 0))
-    port = s_.getsockname()[1]
-    s_.close()
-    return port
+    """A local port that *refuses* connections, rather than resetting them.
+
+    A port still carrying a TIME-WAIT socket from an earlier test resets a new
+    connection instead of refusing it. The client's connect then raises
+    ConnectionResetError, which reads as a failure of the code under test and
+    cost a mutant its clean kill: n2's accept loop is dead, so the test never
+    gets as far as the assertion it was written to make."""
+    for _ in range(50):
+        s_ = socket.socket()
+        s_.bind(("127.0.0.1", 0))
+        port = s_.getsockname()[1]
+        s_.close()
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+        except ConnectionRefusedError:
+            return port                      # nothing listening, and it refuses
+        except OSError:
+            continue                         # TIME-WAIT: try another port
+        continue                             # something is listening
+    raise RuntimeError("no port that refuses connections was found")
 
 
 class _EchoServer:
@@ -1229,7 +1176,7 @@ class TestReverseForward:
                 # where it would warn.
                 channel, client = socket.socketpair()
                 handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", port))
-                assert _closed_within(client, "the refused connection", 3) == b""
+                assert _closed_within(client, "the refused connection") == b""
                 client.close()
             cm.__exit__(None, None, None)
 
@@ -1243,7 +1190,7 @@ class TestReverseForward:
         with caplog.at_level(logging.WARNING, logger="priestsh"):
             handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))   # must not raise
             client.settimeout(3)
-            assert _closed_within(client, "that connection", 3) == b""
+            assert _closed_within(client, "that connection") == b""
         assert "cannot reach the local service" in caplog.text
         assert "the tunnel stays up" in caplog.text
         conn.transport.close.assert_not_called()
@@ -1256,7 +1203,7 @@ class TestReverseForward:
                 channel, client = socket.socketpair()
                 handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))
                 client.settimeout(3)
-                assert client.recv(10) == b""
+                assert _closed_within(client, "the forwarded connection") == b""
         warnings = [r for r in caplog.records if "cannot reach" in r.getMessage()]
         assert len(warnings) == 1
         cm.__exit__(None, None, None)
@@ -1313,7 +1260,7 @@ class TestReverseForward:
         cm.__exit__(None, None, None)
         channel, client = socket.socketpair()
         handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))
-        assert _closed_within(client, "the relayed connection", 3) == b""
+        assert _closed_within(client, "the relayed connection") == b""
         server.close()
 
     def test_reverse_strategy_uses_it_not_fabrics_forward_remote(self):
@@ -1567,7 +1514,7 @@ class TestLocalForward:
             _, cm = self._open(port, refuse=True)
             for _ in range(4):
                 client = self._client(port)
-                assert client.recv(1) == b""
+                assert _closed_within(client, "the forwarded connection") == b""
                 client.close()
             cm.__exit__(None, None, None)
 
@@ -1637,11 +1584,11 @@ class TestLocalForward:
             try:
                 for _ in range(3):
                     client = self._client(port)
-                    assert client.recv(1) == b""
+                    assert _closed_within(client, "the forwarded connection") == b""
                     client.close()
                 time.sleep(0.6)                # let the rate limiter open again
                 client = self._client(port)
-                assert client.recv(1) == b""
+                assert _closed_within(client, "the forwarded connection") == b""
                 client.close()
                 assert _wait_for(lambda: len(warnings()) == 2), warnings()
             finally:
@@ -1779,7 +1726,7 @@ class TestRelayLifecycle:
             try:
                 client = socket.create_connection(("127.0.0.1", port), timeout=5)
                 client.settimeout(5)
-                assert client.recv(16) == b"", "the client was left hanging"
+                assert _closed_within(client, "the client was left hanging") == b""
                 client.close()
                 assert _listens(port), "the listener stopped accepting"
             finally:
@@ -1817,6 +1764,19 @@ def only(seq, what):
     which says nothing about what the code did."""
     assert len(seq) == 1, f"{what}: expected exactly one, got {len(seq)}: {seq!r}"
     return seq[0]
+
+
+def _served(sock, expect=b"ping", what="the connection"):
+    """Send, read the echo, and say what a failure means.
+
+    The reset in an fd-exhaustion test arrives on the *send* -- the peer is
+    already gone by then -- so wrapping only the connect left the failure to
+    report as a bare ConnectionResetError."""
+    try:
+        sock.sendall(b"ping")
+        assert sock.recv(10) == expect, "the forward stopped accepting"
+    except OSError as exc:
+        pytest.fail(f"{what} was not served: {exc!r}")
 
 
 def _connect(port, what="the forward"):
@@ -2017,12 +1977,10 @@ class TestAcceptLoopResilience:
                 client = _connect(port)
                 time.sleep(2.5)            # two back-off rounds, descriptors gone
                 held.release.set()
-                client.sendall(b"ping")
-                assert client.recv(10) == b"ping"
+                _served(client, what="the connection after the shortage")
                 client.close()
                 second = _connect(port)
-                second.sendall(b"ping")
-                assert second.recv(10) == b"ping"
+                _served(second, what="the second connection after the shortage")
                 second.close()
             finally:
                 cm.__exit__(None, None, None)
@@ -2049,8 +2007,7 @@ class TestAcceptLoopResilience:
             try:
                 for _ in range(2):
                     client = _connect(port)
-                    client.sendall(b"ping")
-                    assert client.recv(10) == b"ping"
+                    _served(client, what="the connection during a shortage")
                     client.close()
             finally:
                 cm.__exit__(None, None, None)
@@ -2493,6 +2450,23 @@ class TestHandleSignal:
         with pytest.raises(SystemExit):
             _handle_signal(signal.SIGTERM, None)
 
+    def test_install_signal_handlers_installs_both(self):
+        """The tests above prove the handler works and is not installed by
+        importing; nothing proved that main()'s call actually installs it. A
+        missing signal.signal() line survives both -- the default action kills
+        the process at once, so the Docker teardown tests would pass *faster*,
+        without running the teardown they exist to bound."""
+        before = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGHUP)}
+        try:
+            install_signal_handlers()
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                assert signal.getsignal(sig) is _handle_signal, (
+                    f"{sig!r} is still {signal.getsignal(sig)!r}: main() would let "
+                    f"the default action kill the process without unwinding")
+        finally:
+            for sig, handler in before.items():
+                signal.signal(sig, handler)
+
     def test_not_installed_at_import_time(self):
         # B1: signal handlers must NOT be installed just by importing priestsh.
         for sig in (signal.SIGTERM, signal.SIGHUP):
@@ -2767,10 +2741,12 @@ cm.__enter__()
 print("reverse forward open", flush=True)
 """
 
-    def test_a_reverse_forward_left_open_does_not_stop_the_either(self, tmp_path):
+    def test_a_reverse_forward_left_open_does_not_stop_the_process_either(
+            self, tmp_path):
         # Same hang, other direction: the reverse teardown cancels the forward,
-        # and that cancel waits for a reply. No mutant of this guard is caught by
-        # the unit tests, because their transports are mocks that return at once.
+        # and that cancel waits for a reply. No *other* test can catch this
+        # guard's removal, because their transports are mocks that return at once
+        # -- this one fakes the block, which is why it exists.
         (tmp_path / "priestsh.py").write_text(
             pathlib.Path(priestsh.__file__).read_text())
         sock = socket.socket()
@@ -2788,6 +2764,7 @@ print("reverse forward open", flush=True)
         assert result.returncode == 0, (
             f"the process did not exit cleanly (rc {result.returncode}):\n"
             f"{result.stdout[-500:]}{result.stderr[-1500:]}")
+        assert result.stderr == "", f"the teardown failed at shutdown:\n{result.stderr}"
 
     def test_the_process_exits_even_though_the_forward_was_never_torn_down(
             self, tmp_path):
@@ -2803,6 +2780,11 @@ print("reverse forward open", flush=True)
             f"the process did not exit cleanly (rc {result.returncode}):\n"
             f"{result.stdout[-500:]}{result.stderr[-1500:]}")
         assert "forward open" in result.stdout, result.stdout
+        # The exit code says the process exited, not that the teardown finished:
+        # an "Exception ignored while closing generator" during finalisation does
+        # not change it. A teardown that dies part-way -- leaving the relays
+        # running and the bursts unreported -- has to show up here.
+        assert result.stderr == "", f"the teardown failed at shutdown:\n{result.stderr}"
 
 
 class TestRateLimitedWarnings:
@@ -3154,7 +3136,7 @@ class TestRound2Gaps:
         cm.__exit__(None, None, None)
         with caplog.at_level(logging.DEBUG, logger="priestsh"):
             gate.set()
-            assert client.recv(16) == b""
+            assert _closed_within(client, "the forwarded connection") == b""
             assert _wait_for(lambda: "while the transport" in caplog.text), caplog.text
         assert "cannot reach the remote" not in caplog.text, caplog.text
         client.close()
@@ -3169,7 +3151,7 @@ class TestRound2Gaps:
             for _ in range(2):
                 client = socket.create_connection(("127.0.0.1", port), timeout=5)
                 client.settimeout(5)
-                assert client.recv(16) == b""
+                assert _closed_within(client, "the forwarded connection") == b""
                 client.close()
             time.sleep(0.2)
         cm.__exit__(None, None, None)
@@ -3317,7 +3299,7 @@ class TestRound2Gaps:
         with caplog.at_level(logging.WARNING, logger="priestsh"):
             handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))
             client.settimeout(3)
-            assert client.recv(10) == b""
+            assert _closed_within(client, "the forwarded connection") == b""
             client.close()
         cm.__exit__(None, None, None)
         assert "cannot reach the local service" not in caplog.text, caplog.text
@@ -3332,7 +3314,7 @@ class TestRound2Gaps:
         with caplog.at_level(logging.DEBUG, logger="priestsh"):
             handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))
             client.settimeout(3)
-            assert client.recv(10) == b""
+            assert _closed_within(client, "the forwarded connection") == b""
         assert "cannot reach the local service" not in caplog.text, caplog.text
         client.close()
 
@@ -3462,7 +3444,7 @@ class TestReviewRound3Gaps:
                 for _ in range(3):
                     client = socket.create_connection(("127.0.0.1", port), timeout=5)
                     client.settimeout(5)
-                    assert client.recv(16) == b""
+                    assert _closed_within(client, "the forwarded connection") == b""
                     client.close()
             finally:
                 cm.__exit__(None, None, None)
@@ -3482,7 +3464,7 @@ class TestReviewRound3Gaps:
                 for _ in range(3):
                     client = socket.create_connection(("127.0.0.1", port), timeout=5)
                     client.settimeout(5)
-                    assert client.recv(16) == b""
+                    assert _closed_within(client, "the forwarded connection") == b""
                     client.close()
         finally:
             cm.__exit__(None, None, None)
@@ -3521,7 +3503,7 @@ class TestReviewRound3Gaps:
                 for channel, far in pairs:
                     handler(channel, ("127.0.0.1", 40000), ("127.0.0.1", 8000))
                     far.settimeout(5)
-                    assert far.recv(16) == b""      # connect() closed that channel
+                    assert _closed_within(far, "the far end of the relay") == b""      # connect() closed that channel
         finally:
             cm.__exit__(None, None, None)
             server.close()
