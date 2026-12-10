@@ -152,6 +152,9 @@ behaviour.
 
 ```
 priestsh.py             # main script
+conftest.py             # shared test fixture (forwards are torn down either way)
+requirements.txt        # runtime dependencies
+requirements-dev.txt    # test dependencies
 test_priestsh.py        # unit tests (mocked)
 test_integration.py     # integration tests (Docker only)
 Dockerfile.priestsh     # image that runs the integration tests
@@ -159,3 +162,7 @@ Dockerfile.sshd         # OpenSSH server image
 docker-compose.yml      # wires up sshd + toxiproxy + priestsh
 Makefile                # install / test / docker-test targets
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

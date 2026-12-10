@@ -55,8 +55,11 @@ fabric's `@opens` silently logs in again on a closed transport, which is why `re
   is gone and `main` holds a single clean commit.
 - Re-run a sanitization pass over the tree and every commit message: host names, user names, home
   paths, IP addresses, e-mail addresses. (Clean as of the rebuild; re-check after each change.)
-- Commit author e-mail: the configured address, or GitHub's noreply address.
-- `LICENSE` (none yet): public without one means "all rights reserved".
+- Commit author e-mail: **open**. Every commit is the configured address. GitHub's noreply
+  address hides it, but changing it rewrites the whole history — `main`'s commit included — and
+  needs a force-push, so it has to happen before the repo goes public rather than after.
+- **`LICENSE`: MIT**, added. Public without one means "all rights reserved"; changing it is one
+  commit as long as nothing has been published under it.
 - The repo root *is* the code directory now, so `README.md` is at the root GitHub renders.
 - The agent guide (`CLAUDE.md`, `AGENTS.md`) lives outside the repo, so it is not published; `.gitignore`
   no longer needs to re-include it. Decide whether it should move in.
