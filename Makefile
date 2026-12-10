@@ -1,15 +1,19 @@
 .PHONY: install test docker-build docker-test docker-clean clean
 
+# Point this at the interpreter you want: `make test PYTHON=python3.11` runs the
+# suite under the floor Python, which is the only thing that proves the floor.
+PYTHON ?= python3
+
 # ── local development ─────────────────────────────────────────────────────────
 
 install:
-	pip install fabric paramiko invoke pytest pytest-timeout requests
+	$(PYTHON) -m pip install -r requirements-dev.txt
 
 test:
 	# --timeout is not tidiness: a test that blocks in a join the code
 	# under test is supposed to bound produces no output at all, and a
 	# hang looks like a slow machine.
-	pytest test_priestsh.py -v --timeout=120
+	$(PYTHON) -m pytest test_priestsh.py -v --timeout=120
 
 # ── docker integration tests ──────────────────────────────────────────────────
 

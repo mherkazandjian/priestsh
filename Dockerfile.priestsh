@@ -6,17 +6,14 @@ RUN apt-get update \
         netcat-openbsd \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir \
-    fabric \
-    paramiko \
-    invoke \
-    pytest \
-    pytest-timeout \
-    requests
-
 WORKDIR /app
+
+# Installed before the source, so a code change does not reinstall anything.
+COPY requirements.txt requirements-dev.txt ./
+RUN pip install --no-cache-dir -r requirements-dev.txt
 
 COPY priestsh.py test_integration.py ./
 
-# Default: run integration tests
-CMD ["pytest", "test_integration.py", "-v", "-x", "--timeout=300"]
+# Default: run integration tests. No -x: it stops at the first failure and the
+# rest of the suite is what says whether the fault is one thing or several.
+CMD ["pytest", "test_integration.py", "-v", "--timeout=300"]

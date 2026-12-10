@@ -1,0 +1,6 @@
+# Test-only dependencies: the unit suite and the Docker integration suite.
+-r requirements.txt
+pytest>=9.0,<10
+pytest-timeout>=2.4,<3
+# The integration suite drives Toxiproxy over its REST API.
+requests>=2.31,<3
