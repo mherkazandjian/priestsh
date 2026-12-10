@@ -61,8 +61,9 @@ fabric's `@opens` silently logs in again on a closed transport, which is why `re
 - **`LICENSE`: MIT**, added. Public without one means "all rights reserved"; changing it is one
   commit as long as nothing has been published under it.
 - The repo root *is* the code directory now, so `README.md` is at the root GitHub renders.
-- The agent guide (`CLAUDE.md`, `AGENTS.md`) lives outside the repo, so it is not published; `.gitignore`
-  no longer needs to re-include it. Decide whether it should move in.
+- The agent guide (`CLAUDE.md`, `AGENTS.md`) lives outside the repo and **stays out**: it is a
+  working record for whoever edits this code, not documentation for whoever uses it. It is a
+  symlink to `CLAUDE.md` beside the code directory, so every agent reads the same file.
 
 ## 3. Rename to priestsh (done)
 
