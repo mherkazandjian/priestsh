@@ -2,6 +2,7 @@
 
 import contextlib
 import os
+import warnings
 import pathlib
 import subprocess
 import re
@@ -97,7 +98,7 @@ class _TrackedForward:
 
 
 @pytest.fixture(autouse=True)
-def _torn_down_forwards():
+def _torn_down_forwards(request):
     """Every forward a test opens is torn down, whether the test passed or not.
 
     This is not tidiness: an un-exited forward is what turns a clean kill into a
@@ -119,10 +120,26 @@ def _torn_down_forwards():
     for cm in reversed(live):
         if cm.exited:
             continue
-        try:
-            cm.__exit__(None, None, None)
-        except Exception:        # a test that failed mid-forward may leave one
-            pass
+        # Not silently, and not without a deadline: this fixture is what stopped
+        # the hang moving into a test that failed before its own teardown, and a
+        # fixture that blocks here would hide the failure the test was reporting.
+        # A teardown ERROR after the call's failure still leaves the report
+        # holding the kill.
+        warnings.warn(f"{request.node.name} left a forward open", stacklevel=2)
+        done = threading.Event()
+
+        def tear(cm=cm, done=done):
+            try:
+                cm.__exit__(None, None, None)
+            except Exception:      # a test that failed mid-forward may leave one
+                pass
+            finally:
+                done.set()
+
+        threading.Thread(target=tear, daemon=True).start()
+        if not done.wait(15):
+            pytest.fail("the leftover forward's teardown did not finish in 15s: "
+                        "a wait the code under test is meant to bound is unbounded")
 
 
 @pytest.fixture(autouse=True)
@@ -866,6 +883,8 @@ class TestFreeRemotePortEachSession:
         # stale_after follows the keep-alive interval: 3 x 7 s = 21 s
         events, conns = self._run(_make_tunnel(keep_alive_interval=7),
                                   [SshConnectionFailed, KeyboardInterrupt])
+        assert len(conns) == 2, (
+            f"expected a login per reconnect, got {len(conns)}")
         c1, c2 = conns
         assert events == [("open", c1), ("free", c1, 12345, 21), ("forward", c1),
                           ("open", c2), ("free", c2, 12345, 21), ("forward", c2)]
@@ -875,7 +894,7 @@ class TestFreeRemotePortEachSession:
         # holder may be this session itself, so it must not be touched.
         events, conns = self._run(_make_tunnel(),
                                   [TunnelCheckFailed, KeyboardInterrupt])
-        c1, = conns
+        c1 = only(conns, "a layer-1 recreate must not log in again")
         assert events == [("open", c1), ("free", c1, 12345, 30),
                           ("forward", c1), ("forward", c1)]
 
@@ -883,7 +902,7 @@ class TestFreeRemotePortEachSession:
         events, conns = self._run(
             _make_tunnel(), KeyboardInterrupt,
             free_effect=RuntimeError("sudo: a password is required"))
-        c1, = conns
+        c1 = only(conns, "a failed cleanup must not log in again")
         assert events == [("open", c1), ("free", c1, 12345, 30), ("forward", c1)]
 
     def test_lost_connection_during_cleanup_ends_the_session(self):
@@ -1820,6 +1839,12 @@ def _closed_within(sock, what="the connection", within=5):
     sock.settimeout(within)
     try:
         return sock.recv(16)
+    except ConnectionResetError:
+        # The peer closed it, abortively. That is a close: reporting it as "left
+        # open" would make the message false exactly when a mutant turns a clean
+        # close into an RST -- which is a different bug, and one this should not
+        # hide by mislabelling.
+        return b""
     except (TimeoutError, OSError) as exc:
         pytest.fail(f"{what} was left open: nothing closed it within {within}s "
                     f"({exc!r})")
@@ -1989,13 +2014,13 @@ class TestAcceptLoopResilience:
             cm.__enter__()
             try:
                 held = module.made[0]
-                client = self._client(port)
+                client = _connect(port)
                 time.sleep(2.5)            # two back-off rounds, descriptors gone
                 held.release.set()
                 client.sendall(b"ping")
                 assert client.recv(10) == b"ping"
                 client.close()
-                second = self._client(port)
+                second = _connect(port)
                 second.sendall(b"ping")
                 assert second.recv(10) == b"ping"
                 second.close()
@@ -2023,7 +2048,7 @@ class TestAcceptLoopResilience:
             cm.__enter__()
             try:
                 for _ in range(2):
-                    client = self._client(port)
+                    client = _connect(port)
                     client.sendall(b"ping")
                     assert client.recv(10) == b"ping"
                     client.close()
