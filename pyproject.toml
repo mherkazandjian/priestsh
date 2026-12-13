@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77", "setuptools-scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "priestsh"
+# From git, like --version: a version written here by hand would be a second source that drifts.
+dynamic = ["version"]
+description = "Keep an SSH tunnel (reverse or forward) up, with three layers of failure recovery."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+# The same bounds as requirements.txt (test_priestsh.py checks that the two agree).
+dependencies = [
+    "fabric>=3.2,<4",
+    "paramiko>=5.0,<6",
+    "invoke>=2.2,<3",
+]
+
+[project.urls]
+Homepage = "https://github.com/mherkazandjian/priestsh"
+
+[project.scripts]
+priestsh = "priestsh:main"
+# The same program under the name it replaces: the tool was autossh.py before it was priestsh.
+autossh-ng = "priestsh:main"
+
+[tool.setuptools]
+# One module and nothing else: the tests and the Docker files are not part of the install.
+py-modules = ["priestsh"]
+
+[tool.setuptools_scm]
+# A source tree without .git (an archive, a copy) still builds, as 0.0.0.
+fallback_version = "0.0.0"

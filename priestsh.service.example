@@ -29,6 +29,8 @@ Wants=network-online.target
 Type=simple
 # Edit the path to priestsh.py and the tunnel args for your case.
 # Example: reverse-tunnel remote port 12345 -> local 22 on host alias myserver.
+# Installed with pipx (per-user unit), the command replaces both paths:
+#   ExecStart=%h/.local/bin/priestsh -H myserver -l 22 -r 12345
 ExecStart=/usr/bin/python3 /opt/priestsh/priestsh.py -H myserver -l 22 -r 12345
 Restart=always
 RestartSec=5
