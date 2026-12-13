@@ -62,10 +62,23 @@ with exponential backoff.
 ## Installation
 
 ```bash
-make install
+pipx install git+https://github.com/mherkazandjian/priestsh
+# or into a virtualenv of your own
+python3 -m pip install git+https://github.com/mherkazandjian/priestsh
 ```
 
+This installs two commands that run the same program: `priestsh`, and `autossh-ng` for anyone
+coming from `autossh.py` (see [Upgrading from `autossh.py`](#upgrading-from-autosshpy)). An
+installed copy is outside its git repository, so `--version` reports the file's checksum
+(`sha256:…`) instead of a git description.
+
+Without installing, run the file from a clone: `python priestsh.py …`, after
+`pip install -r requirements.txt`. For development, `make install` installs the runtime and the
+test dependencies; it does not put a command on your `PATH`.
+
 ## Usage
+
+Installed, the examples below are `priestsh …` or `autossh-ng …` instead of `python priestsh.py …`.
 
 ```bash
 # minimal (reverse)
@@ -104,6 +117,10 @@ The tool was renamed, and with it the paths it writes to:
 | script | `autossh.py` | `priestsh.py` |
 | lock dir | `~/.local/state/autossh/` | `~/.local/state/priestsh/` |
 | log file | `~/.local/log/autossh.log` | `~/.local/log/priestsh.log` |
+| command, installed | | `priestsh`, or `autossh-ng` |
+
+`autossh-ng` is only a second name for the same program: it takes the same lock and writes the same
+log as `priestsh`, never the old `autossh` paths.
 
 Stop and disable the old unit before starting the new one: the lock is named per
 tunnel, so two copies of the *same* tunnel exclude each other only while they run
@@ -152,6 +169,7 @@ behaviour.
 
 ```
 priestsh.py             # main script
+pyproject.toml          # installer: the priestsh and autossh-ng commands
 conftest.py             # shared test fixture (forwards are torn down either way)
 requirements.txt        # runtime dependencies
 requirements-dev.txt    # test dependencies

@@ -2692,6 +2692,48 @@ class TestVersionFlag:
         assert "priestsh v9.9" in capsys.readouterr().out
 
 
+class TestPackaging:
+    """pyproject.toml is the installer. It must install both commands, and only the module; and its
+    dependencies must be requirements.txt's -- the Docker image installs from requirements.txt and
+    pip from pyproject.toml, so two lists that drift apart would test one set and ship the other.
+
+    Skipped where pyproject.toml is not beside priestsh.py: the mutation runner copies only the
+    module, the tests and conftest.py into its scratch trees."""
+
+    @staticmethod
+    def _read(name):
+        path = pathlib.Path(priestsh.__file__).with_name(name)
+        if not path.exists():
+            pytest.skip(f"no {name} beside priestsh.py")
+        return path
+
+    def _pyproject(self):
+        tomllib = pytest.importorskip("tomllib")       # 3.11+; one interpreter is enough here
+        with open(self._read("pyproject.toml"), "rb") as f:
+            return tomllib.load(f)
+
+    def test_both_commands_run_main(self):
+        scripts = self._pyproject()["project"]["scripts"]
+        assert scripts == {"priestsh": "priestsh:main", "autossh-ng": "priestsh:main"}, (
+            f"the installed commands are {scripts}")
+        for target in scripts.values():
+            module, attr = target.split(":")
+            assert callable(getattr(sys.modules[module], attr, None)), (
+                f"{target} names nothing callable: the command would fail on start")
+
+    def test_dependencies_are_requirements_txt(self):
+        lines = self._read("requirements.txt").read_text().splitlines()
+        wanted = sorted(line.strip() for line in lines
+                        if line.strip() and not line.lstrip().startswith("#"))
+        shipped = sorted(self._pyproject()["project"]["dependencies"])
+        assert shipped == wanted, (
+            f"pyproject.toml installs {shipped}, requirements.txt (the image) installs {wanted}")
+
+    def test_only_the_module_is_installed(self):
+        modules = self._pyproject()["tool"]["setuptools"]["py-modules"]
+        assert modules == ["priestsh"], f"the install would also ship {modules}"
+
+
 # ===================================================================
 # 17. SshConfigResolver.resolve_proxy (ProxyJump / ProxyCommand)
 # ===================================================================

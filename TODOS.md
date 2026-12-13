@@ -78,12 +78,20 @@ side; the stale-only cleanup still keeps them from fighting over the remote port
 
 ## 4. Packaging
 
-- `pyproject.toml` with a console entry point; dependencies `fabric`, `paramiko`, `invoke` with
-  lower bounds set to versions actually tested.
+- `pyproject.toml`: **done**. `pip`/`pipx install` installs the module alone and two commands,
+  `priestsh` and `autossh-ng` (the old name), both `priestsh:main`. Its dependencies are
+  `requirements.txt`'s, and `TestPackaging` fails if the two drift apart. The package version
+  comes from git through setuptools-scm, so there is no second, hand-written version.
 - The layout is already right for a single-module distribution: `priestsh.py` sits at the repo root,
   which is what the guide's "keep it one file" asks for.
 - `--version` derives from git (tag/describe/commit, else the file's sha256). Add tags once there
   is a release.
+- **Open: `--version` of an installed copy inside an unrelated repository.** `_resolve_version` runs
+  `git describe` in the directory of `__file__`. An installed copy lives in a virtualenv, and when
+  that lies inside some other repository (a dotfiles repository in `$HOME`, with the virtualenv
+  ignored) it reports that repository's commit as a clean version. Fix: take the version from git
+  only when the repository tracks `priestsh.py` (`git ls-files -- <file>` non-empty), else the
+  checksum.
 
 ## 5. CI
 
